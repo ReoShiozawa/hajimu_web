@@ -5,6 +5,7 @@
 
 PLUGIN_NAME = hajimu_web
 SRC         = src/hajimu_web.c
+HEADERS     = src/http_framing.h src/static_open.h
 OUT         = $(PLUGIN_NAME).hjp
 
 # vendored zlib (クロスコンパイル時に使用)
@@ -56,7 +57,7 @@ ifeq ($(OS),Windows_NT)
     CFLAGS  = -Wall -Wextra -O2 -std=gnu11 -D_WIN32_WINNT=0x0601 -DWIN32_LEAN_AND_MEAN
     CFLAGS += -I$(HAJIMU_INCLUDE)
     CFLAGS += -shared
-    LDFLAGS = -lws2_32 -lwinmm -lz -static-libgcc
+    LDFLAGS = -lws2_32 -lbcrypt -lwinmm -lz -static-libgcc
 else ifeq ($(DETECTED_OS),Darwin)
     CFLAGS  = -Wall -Wextra -O2 -std=gnu11 -fPIC -I$(HAJIMU_INCLUDE)
     CFLAGS += -shared -dynamiclib
@@ -72,7 +73,7 @@ endif
 all: $(OUT)
 	@echo "  ビルド完了: $(OUT)"
 
-$(OUT): $(SRC)
+$(OUT): $(SRC) $(HEADERS)
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
 
 # =============================================================================
@@ -94,7 +95,7 @@ $(DIST):
 	mkdir -p $(DIST)
 
 # macOS (ネイティブ)
-$(DIST)/$(PLUGIN_NAME)-macos.hjp: $(SRC) | $(DIST)
+$(DIST)/$(PLUGIN_NAME)-macos.hjp: $(SRC) $(HEADERS) | $(DIST)
 	$(CC) -shared -dynamiclib -fPIC -O2 -std=gnu11 \
 	  -D_DARWIN_C_SOURCE \
 	  -I$(HAJIMU_INCLUDE) \
@@ -104,7 +105,7 @@ $(DIST)/$(PLUGIN_NAME)-macos.hjp: $(SRC) | $(DIST)
 
 # Linux x86_64 (musl 静的リンク)
 # zlib は vendor/zlib/ をソースから組み込む (musl sysroot に zlib がないため)
-$(DIST)/$(PLUGIN_NAME)-linux-x64.hjp: $(SRC) $(ZLIB_SRC) | $(DIST)
+$(DIST)/$(PLUGIN_NAME)-linux-x64.hjp: $(SRC) $(HEADERS) $(ZLIB_SRC) | $(DIST)
 	$(LINUX_CC) -shared -fPIC -O2 -std=gnu11 \
 	  -D_GNU_SOURCE \
 	  -I$(HAJIMU_INCLUDE) -Ivendor/zlib \
@@ -114,12 +115,12 @@ $(DIST)/$(PLUGIN_NAME)-linux-x64.hjp: $(SRC) $(ZLIB_SRC) | $(DIST)
 
 # Windows x86_64 (mingw-w64)
 # zlib は vendor/zlib/ をソースから組み込む
-$(DIST)/$(PLUGIN_NAME)-windows-x64.hjp: $(SRC) $(ZLIB_SRC) | $(DIST)
+$(DIST)/$(PLUGIN_NAME)-windows-x64.hjp: $(SRC) $(HEADERS) $(ZLIB_SRC) | $(DIST)
 	$(WIN_CC) -shared -O2 -std=gnu11 \
 	  -D_WIN32_WINNT=0x0601 -DWIN32_LEAN_AND_MEAN \
 	  -I$(HAJIMU_INCLUDE) -Ivendor/zlib \
 	  $< $(ZLIB_SRC) -o $@ \
-	  -lws2_32 -lwinmm -lpthread -static-libgcc
+	  -lws2_32 -lbcrypt -lwinmm -lpthread -static-libgcc
 	@echo "  → $@"
 
 build-linux: $(DIST)/$(PLUGIN_NAME)-linux-x64.hjp

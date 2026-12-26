@@ -3,7 +3,6 @@ name: Build & Release hajimu_web
 on:
   push:
     branches: [ main ]
-    tags: [ 'v*' ]
   pull_request:
     branches: [ main ]
   workflow_dispatch:
@@ -47,6 +46,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: ReoShiozawa/hajimu
+          ref: 1d04364cf314e8d88e856e25c92fe0a898b299d8 # v1.5.2
           path: _hajimu
           sparse-checkout: include
 
@@ -64,7 +64,10 @@ jobs:
       # ── macOS / Linux ─────────────────────────────────
       - name: ビルド (macOS / Linux)
         if: runner.os != 'Windows'
-        run: make HAJIMU_INCLUDE=include
+        run: |
+          make -B HAJIMU_INCLUDE=include
+          gcc -std=gnu11 -Wall -Wextra -Werror tests/framing_test.c -o framing-test
+          ./framing-test
 
       # ── Windows (MSYS2 MINGW64) ───────────────────────
       - name: MSYS2 セットアップ (Windows)
@@ -78,7 +81,10 @@ jobs:
       - name: ビルド (Windows)
         if: runner.os == 'Windows'
         shell: msys2 {0}
-        run: make HAJIMU_INCLUDE=include
+        run: |
+          make -B HAJIMU_INCLUDE=include
+          gcc -std=gnu11 -Wall -Wextra -Werror tests/framing_test.c -o framing-test
+          ./framing-test
 
       # ── アーティファクト整理 ────────────────────────────
       - name: アーティファクトをリネーム
@@ -109,9 +115,3 @@ jobs:
         with:
           subject-path: dist/*.hjp
           artifact-name: sbom-${{ matrix.suffix }}
-
-      - name: GitHub Releases にアップロード
-        uses: softprops/action-gh-release@v2
-        if: startsWith(github.ref, 'refs/tags/')
-        with:
-          files: dist/*
