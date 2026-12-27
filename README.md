@@ -1,11 +1,15 @@
 <p align="center">
-  <img src="https://img.shields.io/badge/バージョン-5.4.1-blue" alt="version">
+  <img src="https://img.shields.io/badge/バージョン-5.4.3-blue" alt="version">
   <img src="https://img.shields.io/badge/言語-C11-orange" alt="lang">
   <img src="https://img.shields.io/badge/ライセンス-MIT-green" alt="license">
   <img src="https://img.shields.io/badge/対応-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey" alt="platform">
 </p>
 
 # hajimu_web
+
+v5.4.3 では、リクエストごとの配列・辞書とコールバック戻り値の寿命を修正しました。
+戻り値の解放には本体の追加フックが必要です。旧本体でも起動できますが、長時間運用には同時更新を推奨します。
+サーバーの既定の待ち受けは 127.0.0.1 です。
 
 **日本語で書ける HTTP サーバー** — [はじむ言語](https://github.com/ReoShiozawa/hajimu)の Web フレームワーク
 

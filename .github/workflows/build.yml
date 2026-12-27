@@ -96,7 +96,7 @@ jobs:
       - name: チェックサム生成
         shell: bash
         run: |
-          for file in dist/*.hjp; do
+          for file in dist/hajimu_web-${{ matrix.suffix }}.hjp; do
             if command -v sha256sum >/dev/null 2>&1; then
               sha256sum "$file" > "$file.sha256"
             else
@@ -108,10 +108,12 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: hajimu_web-${{ matrix.suffix }}
-          path: dist/
+          path: |
+            dist/hajimu_web-${{ matrix.suffix }}.hjp
+            dist/hajimu_web-${{ matrix.suffix }}.hjp.sha256
       - name: Sign build provenance and SBOM
         if: github.event_name != 'pull_request'
         uses: ./.github/actions/release-integrity
         with:
-          subject-path: dist/*.hjp
+          subject-path: dist/hajimu_web-${{ matrix.suffix }}.hjp
           artifact-name: sbom-${{ matrix.suffix }}

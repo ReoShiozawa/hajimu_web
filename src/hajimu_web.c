@@ -76,6 +76,28 @@ HAJIMU_PLUGIN_EXPORT void hajimu_plugin_set_runtime(HajimuRuntime *rt) {
     __hajimu_runtime = rt;
 }
 
+// 本体とプラグインでCRTが異なるWindowsでも、確保した側で解放する。
+static void (*release_result)(Value *);
+HAJIMU_PLUGIN_EXPORT void hajimu_plugin_set_value_free(void (*release)(Value *)) {
+    release_result=release;
+}
+
+// request_to_value が作成した木と、コールバック引数専用。借用値は渡さない。
+static void free_request(Value value) {
+    if (value.type==VALUE_STRING) free(value.string.data);
+    else if (value.type==VALUE_ARRAY) {
+        for (int i=0;i<value.array.length;i++) free_request(value.array.elements[i]);
+        free(value.array.elements);
+    } else if (value.type==VALUE_DICT) {
+        for (int i=0;i<value.dict.length;i++) {
+            free(value.dict.keys[i]);
+            free_request(value.dict.values[i]);
+        }
+        free(value.dict.keys);
+        free(value.dict.values);
+    }
+}
+
 #include <errno.h>
 #include <signal.h>
 #include <ctype.h>
@@ -1231,7 +1253,9 @@ static void *sse_client_thread(void *arg) {
          sa->callback_func.type == VALUE_BUILTIN)) {
         Value ev = hajimu_string("connected");
         pthread_mutex_lock(&g_server.callback_mutex);
-        hajimu_call(&sa->callback_func, 1, &ev);
+        Value result=hajimu_call(&sa->callback_func, 1, &ev);
+        if (release_result) release_result(&result);
+        free_request(ev);
         pthread_mutex_unlock(&g_server.callback_mutex);
     }
 
@@ -1590,16 +1614,27 @@ static void send_error(socket_t fd, int status_code, const char *message) {
         for (int ei = 0; ei < g_server.error_callback_count; ei++) {
             pthread_mutex_lock(&g_server.callback_mutex);
             Value result = hajimu_call(&g_server.error_callbacks[ei], 3, args);
-            pthread_mutex_unlock(&g_server.callback_mutex);
             if (result.type == VALUE_STRING) {
+                // ネットワーク送信で他のコールバックを待たせない。
+                char *body=strdup(result.string.data);
+                if (release_result) release_result(&result);
+                pthread_mutex_unlock(&g_server.callback_mutex);
+                if (!body) break;
                 send_response(fd, status_code,
                     "text/html; charset=utf-8",
-                    result.string.data, result.string.byte_length);
+                    body, (int)strlen(body));
+                free(body);
+                free_request(args[1]);
+                free_request(args[2]);
                 __sync_fetch_and_add(&g_server.error_count, 1);
                 return;
             }
+            if (release_result) release_result(&result);
+            pthread_mutex_unlock(&g_server.callback_mutex);
             /* 文字列以外 → 次のハンドラへ (next() 相当) */
         }
+        free_request(args[1]);
+        free_request(args[2]);
     }
 
     /* カスタムエラーハンドラを検索 */
@@ -2277,8 +2312,10 @@ static int run_middlewares_before(HttpRequest *req, HttpResponse *resp) {
                     pthread_mutex_lock(&g_server.callback_mutex);
                     /* v5.4: コンテキストはスレッドローカルで設定済み */
                     Value rv = hajimu_call(&mw->callback_func, 1, &req_val);
-                    pthread_mutex_unlock(&g_server.callback_mutex);
                     if (rv.type == VALUE_BOOL && !rv.boolean) result = 1;
+                    if (release_result) release_result(&rv);
+                    pthread_mutex_unlock(&g_server.callback_mutex);
+                    free_request(req_val);
                 }
                 break;
             case MW_COMPRESSION: break; /* after フック側で処理 */
@@ -2677,10 +2714,12 @@ ingress_close:
             Value req_val = request_to_value(&req);
             pthread_mutex_lock(&g_server.callback_mutex);
             Value result  = hajimu_call(&route->callback_func, 1, &req_val);
+            free_request(req_val);
 
             /* レスポンスがまだ送信されていない場合 */
             if (resp.sent) {
                 /* チャンク転送等で既に送信済み → mutexだけ解放 */
+                if (release_result) release_result(&result);
                 pthread_mutex_unlock(&g_server.callback_mutex);
             } else {
                 if (result.type == VALUE_STRING) {
@@ -2721,6 +2760,7 @@ ingress_close:
                 if (resp.body == NULL) {
                     response_set_body(&resp, "OK", 2);
                 }
+                if (release_result) release_result(&result);
                 pthread_mutex_unlock(&g_server.callback_mutex);
                 /* gzip 圧縮 */
                 if (should_compress(&req, &resp)) {
@@ -2821,14 +2861,17 @@ ingress_close:
                 for (int ei = 0; ei < g_server.error_callback_count; ei++) {
                     pthread_mutex_lock(&g_server.callback_mutex);
                     Value result = hajimu_call(&g_server.error_callbacks[ei], 3, args);
-                    pthread_mutex_unlock(&g_server.callback_mutex);
                     if (result.type == VALUE_STRING) {
                         response_set_body(&err_resp, result.string.data,
                                           result.string.byte_length);
                         handled = 1;
-                        break;
                     }
+                    if (release_result) release_result(&result);
+                    pthread_mutex_unlock(&g_server.callback_mutex);
+                    if (handled) break;
                 }
+                free_request(args[1]);
+                free_request(args[2]);
             }
             if (!handled) {
                 char err_body[512];
@@ -5259,7 +5302,7 @@ static Value fn_server_info_v2(int argc, Value *argv) {
     info.dict.length = nkeys;
     info.dict.capacity = nkeys;
     info.dict.keys[0] = strdup("version");
-    info.dict.values[0] = hajimu_string("5.4.1");
+    info.dict.values[0] = hajimu_string("5.4.3");
     info.dict.keys[1] = strdup("port");
     info.dict.values[1] = hajimu_number(g_server.port);
     info.dict.keys[2] = strdup("routes");
@@ -5428,7 +5471,7 @@ HAJIMU_PLUGIN_ABI_EXPORT()
 HAJIMU_PLUGIN_EXPORT HajimuPluginInfo *hajimu_plugin_init(void) {
     static HajimuPluginInfo info = {
         .name           = "hajimu_web",
-        .version        = "5.4.2",
+        .version        = "5.4.3",
         .author         = "はじむ開発チーム",
         .description    = "HTTP ウェブサーバー v5.4 — スレッドローカルコンテキスト・TOCTOU防止・HTTP/1.0対応・Slowloris防御・レートLRU・テンプレート再帰制限・chunkedリクエスト対応",
         .functions      = functions,
