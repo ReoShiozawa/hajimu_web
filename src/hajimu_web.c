@@ -353,7 +353,10 @@ typedef struct {
 
 typedef struct {
     socket_t      listen_fd;
-    int           port;
+    int           port;     /* 起動前: 指定値。listen 後: OS が割り当てた実ポート。 */
+    int           configured;
+    int           local_only;
+    char          local_origin[48];
     char          bind_address[16];
     int           tls_requested;
     int           running;
@@ -432,7 +435,7 @@ typedef struct {
     pthread_mutex_t rate_mutex;
 } WebServer;
 
-static WebServer g_server = {0};
+static WebServer g_server = {.listen_fd = INVALID_SOCK};
 static volatile sig_atomic_t g_shutdown = 0;
 
 /* v5.4: スレッドローカルリクエストコンテキスト */
@@ -1244,9 +1247,10 @@ static void *sse_client_thread(void *arg) {
         "HTTP/1.1 200 OK\r\n"
         "Content-Type: text/event-stream\r\n"
         "Cache-Control: no-cache\r\n"
-        "Connection: keep-alive\r\n"
-        "Access-Control-Allow-Origin: *\r\n\r\n";
-    send(sa->fd, hdr, (int)strlen(hdr), 0);
+        "Connection: keep-alive\r\n";
+    send_all(sa->fd, hdr, strlen(hdr), 0);
+    const char *end = g_server.local_only ? "\r\n" : "Access-Control-Allow-Origin: *\r\n\r\n";
+    send_all(sa->fd, end, strlen(end), 0);
 
     if (hajimu_runtime_available() &&
         (sa->callback_func.type == VALUE_FUNCTION ||
@@ -2495,7 +2499,20 @@ static Value request_to_value(const HttpRequest *req) {
 /* リクエスト処理（メインハンドラ）                                     */
 /* ================================================================= */
 
-static void handle_client(socket_t client_fd, struct sockaddr_in *addr) {
+/* 厳格モードでは受信処理が完了するまで、ユーザー定義エラーハンドラを実行しない。 */
+static void ingress_error(socket_t fd, int status, const char *message) {
+    if (!g_server.local_only) {
+        send_error(fd, status, message);
+        return;
+    }
+    char header[192];
+    int n = stored_printf(header,sizeof(header),
+        "HTTP/1.1 %d %s\r\nConnection: close\r\nCache-Control: no-store\r\nContent-Length: 0\r\n\r\n",
+        status, status_text(status));
+    send_all(fd, header, (size_t)n, 0);
+}
+
+static void handle_client_request(socket_t client_fd, struct sockaddr_in *addr) {
     int ka_request_count = 0;
     int ka_max = g_server.keep_alive_max_requests > 0
               ? g_server.keep_alive_max_requests : 100;
@@ -2546,7 +2563,7 @@ static void handle_client(socket_t client_fd, struct sockaddr_in *addr) {
         if (now_ts.tv_sec > recv_deadline.tv_sec ||
             (now_ts.tv_sec == recv_deadline.tv_sec &&
              now_ts.tv_nsec >= recv_deadline.tv_nsec)) {
-            send_error(client_fd, 408, "Request Timeout");
+            ingress_error(client_fd, 408, "Request Timeout");
             free(raw);
             close_socket(client_fd);
             return;
@@ -2556,7 +2573,7 @@ static void handle_client(socket_t client_fd, struct sockaddr_in *addr) {
         if (n <= 0) break;
 
         size_t need=(size_t)total+(size_t)n;
-        if(need>max_wire){send_error(client_fd,413,"Request too large");goto ingress_close;}
+        if(need>max_wire){ingress_error(client_fd,413,"Request too large");goto ingress_close;}
         if(need>capacity){
             while(capacity<need) capacity=capacity>max_wire/2?max_wire:capacity*2;
             char *grown=(char *)realloc(raw,capacity+1);
@@ -2568,13 +2585,17 @@ static void handle_client(socket_t client_fd, struct sockaddr_in *addr) {
         if(!header_size){
             char *last=strstr(raw+(previous>3?previous-3:0),"\r\n\r\n");
             if(!last){
-                if(total>64*1024){send_error(client_fd,413,"Headers too large");goto ingress_close;}
+                if(total>64*1024){ingress_error(client_fd,413,"Headers too large");goto ingress_close;}
                 continue;
             }
             header_size=(size_t)(last-raw)+4;
             int expect=0;
             if(header_size>64u*1024u || !hw_framing(raw,header_size,&declared,&framed_chunked,&expect)){
-                send_error(client_fd,400,"Invalid request headers");goto ingress_close;
+                ingress_error(client_fd,400,"Invalid request headers");goto ingress_close;
+            }
+            if (g_server.local_only && !hw_local_headers(raw, header_size, g_server.local_origin)) {
+                ingress_error(client_fd, 403, "Forbidden");
+                goto ingress_close;
             }
             if(expect && (declared || framed_chunked) && (size_t)total==header_size){
                 static const char message[]="HTTP/1.1 100 Continue\r\n\r\n";
@@ -2584,7 +2605,7 @@ static void handle_client(socket_t client_fd, struct sockaddr_in *addr) {
         size_t avail=(size_t)total-header_size;
         if(framed_chunked){
             int complete=hw_chunks(raw+header_size,avail,&chunks,NULL);
-            if(complete<0){send_error(client_fd,400,"Invalid request body");goto ingress_close;}
+            if(complete<0){ingress_error(client_fd,400,"Invalid request body");goto ingress_close;}
             if(!complete) continue;
             if(chunks.cursor<avail) ka_request_count=ka_max; /* no pipeline buffering */
         } else{
@@ -2594,14 +2615,14 @@ static void handle_client(socket_t client_fd, struct sockaddr_in *addr) {
         incoming_complete=1;break;
     }
     if(!incoming_complete){
-        if(total) send_error(client_fd,400,"Incomplete request");
+        if(total) ingress_error(client_fd,400,"Incomplete request");
 ingress_close:
         free(raw);close_socket(client_fd);return;
     }
 
     HttpRequest req;
     if (parse_http_request(raw, total, &req) != 0) {
-        send_error(client_fd, 400, "Bad request");
+        ingress_error(client_fd, 400, "Bad request");
         free(raw);
         close_socket(client_fd);
         return;
@@ -2912,6 +2933,12 @@ ingress_close:
     close_socket(client_fd);
 }
 
+static void handle_client(socket_t client_fd, struct sockaddr_in *addr) {
+    handle_client_request(client_fd, addr);
+    /* 次回の起動通知はリクエスト外。前回のスタック上のコンテキストを残さない。 */
+    pthread_setspecific(g_ctx_key, NULL);
+}
+
 /* ================================================================= */
 /* シグナルハンドラ                                                    */
 /* ================================================================= */
@@ -2932,6 +2959,29 @@ static void signal_handler(int sig) {
 
 /* --- サーバー管理 --- */
 
+/* 同じプロセスで設定し直すときも、登録した静的応答と mutex は一度だけ解放する。 */
+static void clear_server_config(void) {
+    pthread_mutex_destroy(&g_server.sse_mutex);
+    pthread_mutex_destroy(&g_server.thread_mutex);
+    pthread_mutex_destroy(&g_server.callback_mutex);
+    pthread_mutex_destroy(&g_server.session_mutex);
+    pthread_mutex_destroy(&g_server.rate_mutex);
+
+    for (int i = 0; i < g_server.route_count; i++) {
+        if (g_server.routes[i].static_body) {
+            free(g_server.routes[i].static_body);
+            g_server.routes[i].static_body = NULL;
+        }
+    }
+    for (int i = 0; i < g_server.error_handler_count; i++) {
+        if (g_server.error_handlers[i].body) {
+            free(g_server.error_handlers[i].body);
+            g_server.error_handlers[i].body = NULL;
+        }
+    }
+    g_server.configured = 0;
+}
+
 static Value fn_server_create(int argc, Value *argv) {
     (void)argc;
     if (argv[0].type != VALUE_NUMBER) {
@@ -2946,9 +2996,9 @@ static Value fn_server_create(int argc, Value *argv) {
         return hajimu_bool(false);
     }
     double port_value=argv[0].number;
-    if (!(port_value>=1 && port_value<=65535) || port_value!=(int)port_value) {
+    if (!(port_value>=0 && port_value<=65535) || port_value!=(int)port_value) {
         fprintf(stderr,
-            "[hajimu_web] error: port must be 1-65535\n");
+            "[hajimu_web] error: port must be 0-65535\n");
         return hajimu_bool(false);
     }
     const char *address="127.0.0.1";
@@ -2959,7 +3009,9 @@ static Value fn_server_create(int argc, Value *argv) {
     }
     struct in_addr valid;
     if(inet_pton(AF_INET,address,&valid)!=1) return hajimu_bool(false);
+    if (g_server.configured) clear_server_config();
     memset(&g_server, 0, sizeof(g_server));
+    g_server.configured = 1;
     g_server.listen_fd = INVALID_SOCK;
     g_server.port = (int)port_value;
     snprintf(g_server.bind_address,sizeof(g_server.bind_address),"%s",address);
@@ -2988,6 +3040,14 @@ static Value fn_server_create(int argc, Value *argv) {
     return hajimu_bool(true);
 }
 
+/* ローカル画面を配る場合の明示的なモード。任意のアドレスは受け取らない。 */
+static Value fn_local_server_create(int argc, Value *argv) {
+    Value port = argc ? argv[0] : hajimu_number(0);
+    Value created = fn_server_create(1, &port);
+    if (created.boolean) g_server.local_only = 1;
+    return created;
+}
+
 /* --- ミドルウェア --- */
 
 static Value fn_middleware(int argc, Value *argv) {
@@ -3008,6 +3068,7 @@ static Value fn_middleware(int argc, Value *argv) {
     if (strcmp(name, "logger") == 0) {
         mw->type = MW_LOGGER;
     } else if (strcmp(name, "CORS") == 0 || strcmp(name, "cors") == 0) {
+        if (g_server.local_only) return hajimu_bool(false);
         mw->type = MW_CORS;
         g_server.cors_enabled = 1;
     } else if (strcmp(name, "security") == 0) {
@@ -3420,12 +3481,14 @@ static Value fn_static_cache(int argc, Value *argv) {
 }
 
 static Value fn_cors_enable(int argc, Value *argv) {
+    if (g_server.local_only) return hajimu_bool(false);
     (void)argc; (void)argv;
     g_server.cors_enabled = 1;
     return hajimu_bool(true);
 }
 
 static Value fn_cors_config(int argc, Value *argv) {
+    if (g_server.local_only) return hajimu_bool(false);
     if (argc < 1 || argv[0].type != VALUE_STRING)
         return hajimu_bool(false);
     g_server.cors_enabled = 1;
@@ -3835,8 +3898,9 @@ static Value fn_route_list(int argc, Value *argv) {
 /* --- サーバー起動 / 停止 --- */
 
 static Value fn_server_start(int argc, Value *argv) {
-    (void)argc; (void)argv;
-    if(g_server.tls_requested || !g_server.port || g_server.running) return hajimu_bool(false);
+    if (g_server.tls_requested || !g_server.configured || g_server.running) return hajimu_bool(false);
+    if (argc && ((argv[0].type != VALUE_FUNCTION && argv[0].type != VALUE_BUILTIN) ||
+                 !hajimu_runtime_available())) return hajimu_bool(false);
 #ifdef _WIN32
     WSADATA wsa;
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
@@ -3848,35 +3912,42 @@ static Value fn_server_start(int argc, Value *argv) {
     g_server.listen_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (g_server.listen_fd == INVALID_SOCK) {
         fprintf(stderr, "[hajimu_web] エラー: ソケット作成に失敗しました\n");
-        return hajimu_bool(false);
+        goto start_failed;
     }
 
     int opt = 1;
-    setsockopt(g_server.listen_fd, SOL_SOCKET, SO_REUSEADDR,
-               (const char *)&opt, sizeof(opt));
+#ifdef _WIN32
+    /* Windows の REUSEADDR は待受中のアドレスにも再 bind できる。ローカル画面は排他。 */
+    if (g_server.local_only) {
+        if (setsockopt(g_server.listen_fd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+                       (const char *)&opt, sizeof(opt)) != 0) goto start_failed;
+    } else
+#endif
+    {
+        setsockopt(g_server.listen_fd, SOL_SOCKET, SO_REUSEADDR, (const char *)&opt, sizeof(opt));
+    }
 
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
-    if(inet_pton(AF_INET,g_server.bind_address,&addr.sin_addr)!=1){
-        close_socket(g_server.listen_fd);g_server.listen_fd=INVALID_SOCK;
-        return hajimu_bool(false);
-    }
+    if (inet_pton(AF_INET, g_server.bind_address, &addr.sin_addr) != 1) goto start_failed;
     addr.sin_port = htons((uint16_t)g_server.port);
-
-    if (bind(g_server.listen_fd,
-             (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        fprintf(stderr,
-            "[hajimu_web] error: bind port %d failed (%s)\n",
-            g_server.port, strerror(errno));
-        close_socket(g_server.listen_fd);
-        return hajimu_bool(false);
+    if (bind(g_server.listen_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        fprintf(stderr, "[hajimu_web] bind port %d failed (code %d)\n", g_server.port, sock_errno);
+        goto start_failed;
     }
+    if (listen(g_server.listen_fd, 128) < 0) goto start_failed;
 
-    if (listen(g_server.listen_fd, 128) < 0) {
-        fprintf(stderr, "[hajimu_web] エラー: listen に失敗しました\n");
-        close_socket(g_server.listen_fd);
-        return hajimu_bool(false);
+    /* 空きポートを探して閉じ直さず、実際に listen したソケットから番号を得る。 */
+    socklen_t addr_len = sizeof(addr);
+    if (getsockname(g_server.listen_fd, (struct sockaddr *)&addr, &addr_len) != 0) goto start_failed;
+    g_server.port = ntohs(addr.sin_port);
+    if (g_server.local_only) {
+        /* ブラウザは HTTP の既定ポート :80 を Origin から省略する。 */
+        if (g_server.port == 80)
+            snprintf(g_server.local_origin, sizeof(g_server.local_origin), "http://127.0.0.1");
+        else
+            snprintf(g_server.local_origin, sizeof(g_server.local_origin), "http://127.0.0.1:%d", g_server.port);
     }
 
     signal(SIGINT, signal_handler);
@@ -3905,6 +3976,13 @@ static Value fn_server_start(int argc, Value *argv) {
     printf("  +==========================================+\n");
     printf("\n");
 
+    if (argc) {
+        /* accept 前の呼出元スレッドで一度だけ通知。ハンドラは待たずに戻る。 */
+        Value port = hajimu_number(g_server.port);
+        Value result = hajimu_call(&argv[0], 1, &port);
+        if (release_result) release_result(&result);
+    }
+    fflush(stdout);
     /* メインイベントループ (v5.0: スレッドプール) */
     while (!g_shutdown) {
         struct sockaddr_in client_addr;
@@ -3958,7 +4036,6 @@ static Value fn_server_start(int argc, Value *argv) {
         close_socket(g_server.listen_fd);
         g_server.listen_fd = INVALID_SOCK;
     }
-    g_server.running = 0;
 
     /* SSE クライアント切断 */
     pthread_mutex_lock(&g_server.sse_mutex);
@@ -3977,24 +4054,8 @@ static Value fn_server_start(int argc, Value *argv) {
         if(done) break;
         hjp_sleep_us(10000);
     }
-    pthread_mutex_destroy(&g_server.sse_mutex);
-    pthread_mutex_destroy(&g_server.thread_mutex);
-    pthread_mutex_destroy(&g_server.callback_mutex);
-    pthread_mutex_destroy(&g_server.session_mutex);
-    pthread_mutex_destroy(&g_server.rate_mutex);
-
-    for (int i = 0; i < g_server.route_count; i++) {
-        if (g_server.routes[i].static_body) {
-            free(g_server.routes[i].static_body);
-            g_server.routes[i].static_body = NULL;
-        }
-    }
-    for (int i = 0; i < g_server.error_handler_count; i++) {
-        if (g_server.error_handlers[i].body) {
-            free(g_server.error_handlers[i].body);
-            g_server.error_handlers[i].body = NULL;
-        }
-    }
+    clear_server_config();
+    g_server.running = 0;
 #ifdef _WIN32
     WSACleanup();
 #endif
@@ -4003,10 +4064,21 @@ static Value fn_server_start(int argc, Value *argv) {
            "(リクエスト数: %lld, エラー数: %lld)\n",
            g_server.total_requests, g_server.error_count);
     return hajimu_bool(true);
+
+start_failed:
+    if (g_server.listen_fd != INVALID_SOCK) {
+        close_socket(g_server.listen_fd);
+        g_server.listen_fd = INVALID_SOCK;
+    }
+#ifdef _WIN32
+    WSACleanup();
+#endif
+    return hajimu_bool(false);
 }
 
 static Value fn_server_stop(int argc, Value *argv) {
     (void)argc; (void)argv;
+    if (!g_server.running) return hajimu_bool(true);
     g_shutdown = 1;
     if (g_server.listen_fd != INVALID_SOCK) {
         close_socket(g_server.listen_fd);
@@ -5329,9 +5401,10 @@ static Value fn_server_info_v2(int argc, Value *argv) {
 /* ================================================================= */
 
 static HajimuPluginFunc functions[] = {
-    /* サーバー管理 (6) */
+    /* サーバー管理 (7) */
     {"サーバー作成",         fn_server_create,      1, 2},
-    {"起動",               fn_server_start,        0, 0},
+    {"ローカルサーバー作成", fn_local_server_create, 0, 1},
+    {"起動",               fn_server_start,        0, 1},
     {"停止",               fn_server_stop,         0, 0},
     {"ポート取得",          fn_get_port,            0, 0},
     {"実行中",             fn_is_running,          0, 0},

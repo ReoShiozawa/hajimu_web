@@ -52,6 +52,41 @@ static int hw_framing(const char *raw,size_t header,size_t *declared,int *chunks
     }
     return 0;
 }
+/* 呼び出し元が構文を検査済みのヘッダーだけを渡す。Host/Origin を辞書化する前に
+ * 個数・値を検査する。通常の GET/HEAD ではブラウザが Origin を送らないことがある。 */
+static int hw_local_headers(const char *raw, size_t header, const char *origin) {
+    const char *end = raw + header;
+    const char *next = hw_crlf(raw, header);
+    if (!next || strncmp(origin, "http://", 7) != 0) return 0;
+    const char *authority = origin + 7;
+    int read_only = (size_t)(next - raw) >= 4 && memcmp(raw, "GET ", 4) == 0;
+    read_only |= (size_t)(next - raw) >= 5 && memcmp(raw, "HEAD ", 5) == 0;
+    int hosts = 0, origins = 0;
+    for (const char *p = next + 2; p < end; p = next + 2) {
+        next = hw_crlf(p, (size_t)(end-p));
+        if (!next) return 0;
+        if (next == p) return hosts == 1 && (origins == 1 || read_only);
+        const char *colon = memchr(p, ':', (size_t)(next-p));
+        if (!colon) return 0;
+        /* 受信時に折り返しや制御文字を解釈し直さない。 */
+        for (const char *q = colon + 1; q < next; ++q)
+            if (((unsigned char)*q < 32 && *q != '\t') || (unsigned char)*q == 127) return 0;
+        const char *value = colon + 1, *stop = next;
+        while (value < stop && (*value == ' ' || *value == '\t')) ++value;
+        while (value < stop && (stop[-1] == ' ' || stop[-1] == '\t')) --stop;
+        size_t size = (size_t)(stop-value);
+        if (hw_equal(p,(size_t)(colon-p),"Host")) {
+            if (++hosts != 1) return 0;
+            if (size == strlen(authority) && memcmp(value,authority,size) == 0) continue;
+            if (strcmp(authority,"127.0.0.1") == 0 && hw_equal(value,size,"127.0.0.1:80")) continue;
+            return 0;
+        }
+        if (hw_equal(p,(size_t)(colon-p),"Origin")) {
+            if (++origins != 1 || size != strlen(origin) || memcmp(value,origin,size) != 0) return 0;
+        }
+    }
+    return 0;
+}
 /* 1 = complete, 0 = await more bytes, -1 = invalid. Optional output is a
  * separately sized buffer used on a second pass; input may contain NUL. */
 static int hw_chunks(const char *body,size_t length,HWChunks *s,char *output){
