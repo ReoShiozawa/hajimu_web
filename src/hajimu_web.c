@@ -178,6 +178,8 @@ static int stored_printf(char *dst,size_t capacity,const char *fmt,...){
 #define HW_MAX_PATH             2048
 #define HW_MAX_HEADER_VALUE     4096
 #define HW_MAX_BODY             (4 * 1024 * 1024)
+#define HW_MAX_CONFIGURED_BODY  (16 * 1024 * 1024)
+#define HW_MAX_LOCAL_FILE       (128L * 1024 * 1024)
 #define HW_READ_BUF             8192
 #define HW_MAX_PARAMS           32
 #define HW_MAX_QUERY_PARAMS     32
@@ -356,6 +358,7 @@ typedef struct {
     int           port;     /* 起動前: 指定値。listen 後: OS が割り当てた実ポート。 */
     int           configured;
     int           local_only;
+    size_t        body_limit;
     char          local_origin[48];
     char          bind_address[16];
     int           tls_requested;
@@ -730,15 +733,19 @@ static ssize_t send_all(socket_t fd, const void *data, size_t len, int flags) {
     return (ssize_t)len;
 }
 
-static void generate_etag(const char *filepath, long file_size,
-                          char *etag, int etag_size) {
+static void generate_etag(FILE *file, long file_size, char *etag, int etag_size) {
     struct stat st;
-    if (stat(filepath, &st) == 0) {
-        snprintf(etag, etag_size, "\"%lx-%lx\"",
-                 (unsigned long)st.st_mtime, (unsigned long)file_size);
-    } else {
-        snprintf(etag, etag_size, "\"%lx\"", (unsigned long)file_size);
-    }
+    if (fstat(fileno(file), &st) != 0) return;
+#if defined(__APPLE__)
+    long ns=st.st_mtimespec.tv_nsec;
+#elif defined(__linux__)
+    long ns=st.st_mtim.tv_nsec;
+#else
+    long ns=0;
+#endif
+    snprintf(etag, etag_size, "W/\"%llx-%llx-%lx-%lx\"",
+        (unsigned long long)st.st_ino,(unsigned long long)st.st_mtime,
+        (unsigned long)ns,(unsigned long)file_size);
 }
 
 /* ================================================================= */
@@ -746,6 +753,7 @@ static void generate_etag(const char *filepath, long file_size,
 /* ================================================================= */
 
 #include "http_framing.h"
+#include "json_validate.h"
 
 static int parse_http_request(const char *raw, int raw_len, HttpRequest *req) {
     memset(req, 0, sizeof(*req));
@@ -1195,13 +1203,36 @@ static int gzip_compress(const char *input, int input_len,
     return 1;
 }
 
+/* gzip を明示的に許した場合だけ圧縮。quality=0 は許可ではない。 */
+static int accepts_gzip(const char *header) {
+    if(!header) return 0;
+    while(*header) {
+        while(*header==' '||*header=='\t'||*header==',') header++;
+        const char *end=strchr(header,','); if(!end) end=header+strlen(header);
+        const char *semi=memchr(header,';',(size_t)(end-header));
+        const char *stop=semi?semi:end;
+        while(stop>header && (stop[-1]==' '||stop[-1]=='\t')) stop--;
+        if(stop-header==4 && strncasecmp(header,"gzip",4)==0) {
+            if(!semi) return 1;
+            const char *q=semi+1; while(q<end && (*q==' '||*q=='\t')) q++;
+            if(end-q<3 || q[0]!='q' || q[1]!='=') return 0;
+            char *last;
+            double quality=strtod(q+2,&last);
+            while(last<end && (*last==' '||*last=='\t')) last++;
+            return last==end && quality>0 && quality<=1;
+        }
+        header=end;
+    }
+    return 0;
+}
+
 static int should_compress(const HttpRequest *req, const HttpResponse *resp) {
     if (!g_server.compression_enabled) return 0;
     int min_sz = g_server.compression_min_size > 0
                  ? g_server.compression_min_size : 1024;
     if (!resp->body || resp->body_length < min_sz) return 0;
     const char *ae = get_header(req, "Accept-Encoding");
-    if (!ae || !strstr(ae, "gzip")) return 0;
+    if (!accepts_gzip(ae)) return 0;
     if (strstr(resp->content_type, "text/") ||
         strstr(resp->content_type, "application/json") ||
         strstr(resp->content_type, "application/javascript") ||
@@ -1246,7 +1277,7 @@ static void *sse_client_thread(void *arg) {
     const char *hdr =
         "HTTP/1.1 200 OK\r\n"
         "Content-Type: text/event-stream\r\n"
-        "Cache-Control: no-cache\r\n"
+        "Cache-Control: no-store\r\n"
         "Connection: keep-alive\r\n";
     send_all(sa->fd, hdr, strlen(hdr), 0);
     const char *end = g_server.local_only ? "\r\n" : "Access-Control-Allow-Origin: *\r\n\r\n";
@@ -1418,6 +1449,8 @@ static void response_init(HttpResponse *resp) {
 
 static void response_set_header(HttpResponse *resp,
                                 const char *key, const char *value) {
+    if (g_server.local_only && (strcasecmp(key,"Cache-Control")==0 ||
+         strcasecmp(key,"Expires")==0 || strcasecmp(key,"Access-Control-Allow-Origin")==0)) return;
     if (resp->header_count >= HW_MAX_RESP_HEADERS) return;
     /* v5.3: CRLF インジェクション防止 */
     sanitize_header_value(key, resp->headers[resp->header_count].key, 256);
@@ -1519,6 +1552,8 @@ static void send_response_obj(socket_t fd, HttpResponse *resp) {
         resp->content_type, resp->body_length, date,
         conn_val);
 
+    if(g_server.local_only)
+        hlen += stored_printf(header + hlen, hdr_need - hlen,"Cache-Control: no-store\r\n");
     for (int i = 0; i < resp->header_count; i++) {
         hlen += stored_printf(header + hlen, hdr_need - hlen,
             "%s: %s\r\n", resp->headers[i].key, resp->headers[i].value);
@@ -2020,14 +2055,25 @@ static int try_static_directory(socket_t fd, const HttpRequest *req,
 
     const char *mime = get_mime_type(filepath);
 
+    if (g_server.local_only && file_size > HW_MAX_LOCAL_FILE) {
+        fclose(f); send_error(fd,413,"Static file too large"); return 1;
+    }
+
     /* ETag / 304 判定 */
     char etag[128] = {0};
     if (g_server.static_etag) {
-        generate_etag(filepath, file_size, etag, sizeof(etag));
+        generate_etag(f, file_size, etag, sizeof(etag));
         const char *if_none_match = get_header(req, "If-None-Match");
-        if (if_none_match && strcmp(if_none_match, etag) == 0) {
+        if (etag[0] && if_none_match && strcmp(if_none_match, etag) == 0) {
             fclose(f);
-            send_response(fd, 304, mime, "", 0);
+            char response[512];
+            int bytes=stored_printf(response,sizeof(response),
+                "HTTP/1.1 304 Not Modified\r\nETag: %s\r\nCache-Control: %s, max-age=%d\r\n"
+                "Vary: Accept-Encoding\r\nConnection: %s\r\n\r\n", etag,
+                g_server.local_only?"private":"public",g_server.static_cache_seconds,
+                g_server.keep_alive_enabled?"keep-alive":"close");
+            if(g_server.cors_enabled) send_response(fd,304,mime,"",0);
+            else send_all(fd,response,(size_t)bytes,0);
             return 1;
         }
     }
@@ -2057,6 +2103,19 @@ static int try_static_directory(socket_t fd, const HttpRequest *req,
         }
     }
 
+    char *compressed=NULL;
+    int compressed_len=0;
+    int variant=g_server.compression_enabled && file_size>0 && file_size<=1024*1024 &&
+       (strncmp(mime,"text/",5)==0 || strstr(mime,"javascript") || strstr(mime,"json") || strstr(mime,"svg"));
+    if(variant && !range_hdr && accepts_gzip(get_header(req,"Accept-Encoding"))) {
+        char *data=malloc((size_t)file_size);
+        if(data && fread(data,1,(size_t)file_size,f)==(size_t)file_size) {
+            gzip_compress(data,(int)file_size,&compressed,&compressed_len);
+        }
+        free(data);
+        if(fseek(f,0,SEEK_SET)!=0) {free(compressed);fclose(f);return 0;}
+    }
+
     char date[64];
     get_http_date(date, sizeof(date));
 
@@ -2084,14 +2143,19 @@ static int try_static_directory(socket_t fd, const HttpRequest *req,
             "Date: %s\r\n"
             "Server: hajimu_web/5.4\r\n"
             "Connection: %s\r\n",
-            mime, file_size, date,
+            mime, compressed?(long)compressed_len:file_size, date,
             g_server.keep_alive_enabled ? "keep-alive" : "close");
     }
 
+    if(variant) hlen += stored_printf(header+hlen,sizeof(header)-hlen,"Vary: Accept-Encoding\r\n");
+    if(compressed) hlen += stored_printf(header+hlen,sizeof(header)-hlen,"Content-Encoding: gzip\r\n");
     if (g_server.static_cache_seconds > 0) {
         hlen += stored_printf(header + hlen, sizeof(header) - hlen,
-            "Cache-Control: public, max-age=%d\r\n",
-            g_server.static_cache_seconds);
+            "Cache-Control: %s, max-age=%d\r\n",
+            g_server.local_only?"private":"public",g_server.static_cache_seconds);
+    }
+    else if(g_server.local_only) {
+        hlen += stored_printf(header+hlen,sizeof(header)-hlen,"Cache-Control: no-store\r\n");
     }
     if (etag[0]) {
         hlen += stored_printf(header + hlen, sizeof(header) - hlen,
@@ -2117,11 +2181,15 @@ static int try_static_directory(socket_t fd, const HttpRequest *req,
 
     /* v5.2: HEAD リクエストではボディ送信をスキップ */
     if (req->method == METHOD_HEAD) {
+        free(compressed);
         fclose(f);
         return 1;
     }
 
-    if (is_range) {
+    if(compressed) {
+        send_all(fd,compressed,(size_t)compressed_len,0);
+        free(compressed);
+    } else if (is_range) {
         fseek(f, range_start, SEEK_SET);
         long remaining = range_end - range_start + 1;
         char buf[HW_STATIC_BUF];
@@ -2135,9 +2203,13 @@ static int try_static_directory(socket_t fd, const HttpRequest *req,
         }
     } else {
         char buf[HW_STATIC_BUF];
-        size_t nread;
-        while ((nread = fread(buf, 1, sizeof(buf), f)) > 0)
-            if(send_all(fd, buf, nread, 0)<0) break;
+        long remaining = file_size;
+        while (remaining > 0) {
+            size_t wanted = remaining < (long)sizeof(buf) ? (size_t)remaining : sizeof(buf);
+            size_t got = fread(buf, 1, wanted, f);
+            if (!got || send_all(fd,buf,got,0)<0) break;
+            remaining -= (long)got;
+        }
     }
     fclose(f);
     return 1;
@@ -2356,7 +2428,10 @@ static Value request_to_value(const HttpRequest *req) {
     /* [2] raw_query */
     hajimu_array_push(&arr, hajimu_string(req->raw_query));
     /* [3] body */
-    hajimu_array_push(&arr, hajimu_string(req->body ? req->body : ""));
+    /* バイナリは文字列へ変換しない。本文バイト列() で明示的に取得する。 */
+    const char *type=get_header(req,"Content-Type");
+    int binary=g_server.local_only && type && strncmp(type,"application/octet-stream",24)==0;
+    hajimu_array_push(&arr, hajimu_string(req->body && !binary ? req->body : ""));
     /* [4] client_ip */
     hajimu_array_push(&arr, hajimu_string(req->client_ip));
 
@@ -2532,7 +2607,7 @@ static void handle_client_request(socket_t client_fd, struct sockaddr_in *addr) 
     char buf[HW_READ_BUF];
     int total=0, incoming_complete=0, framed_chunked=0;
     size_t capacity=HW_READ_BUF, header_size=0, declared=0;
-    const size_t max_wire=HW_MAX_BODY+64u*1024u;
+    const size_t max_wire=g_server.body_limit+64u*1024u;
     HWChunks chunks={0};
     char *raw=(char *)malloc(capacity+1);
     if(!raw){close_socket(client_fd);return;}
@@ -2590,8 +2665,9 @@ static void handle_client_request(socket_t client_fd, struct sockaddr_in *addr) 
             }
             header_size=(size_t)(last-raw)+4;
             int expect=0;
-            if(header_size>64u*1024u || !hw_framing(raw,header_size,&declared,&framed_chunked,&expect)){
-                ingress_error(client_fd,400,"Invalid request headers");goto ingress_close;
+            int framed=header_size<=64u*1024u ? hw_framing(raw,header_size,&declared,&framed_chunked,&expect,g_server.body_limit):0;
+            if(framed<=0){
+                ingress_error(client_fd,framed<0?413:400,"Invalid request headers");goto ingress_close;
             }
             if (g_server.local_only && !hw_local_headers(raw, header_size, g_server.local_origin)) {
                 ingress_error(client_fd, 403, "Forbidden");
@@ -2604,8 +2680,8 @@ static void handle_client_request(socket_t client_fd, struct sockaddr_in *addr) 
         }
         size_t avail=(size_t)total-header_size;
         if(framed_chunked){
-            int complete=hw_chunks(raw+header_size,avail,&chunks,NULL);
-            if(complete<0){ingress_error(client_fd,400,"Invalid request body");goto ingress_close;}
+            int complete=hw_chunks(raw+header_size,avail,&chunks,NULL,g_server.body_limit);
+            if(complete<0){ingress_error(client_fd,complete==-2?413:400,"Invalid request body");goto ingress_close;}
             if(!complete) continue;
             if(chunks.cursor<avail) ka_request_count=ka_max; /* no pipeline buffering */
         } else{
@@ -2633,7 +2709,7 @@ ingress_close:
         if(!req.body) goto ingress_close;
         if(framed_chunked){
             HWChunks copy={0};
-            if(hw_chunks(raw+header_size,(size_t)total-header_size,&copy,req.body)!=1){
+            if(hw_chunks(raw+header_size,(size_t)total-header_size,&copy,req.body,g_server.body_limit)!=1){
                 free(req.body);goto ingress_close;
             }
         }else memcpy(req.body,raw+header_size,body_size);
@@ -2655,6 +2731,12 @@ ingress_close:
 
     /* ボディ自動解析 */
     auto_parse_body(&req);
+    if(g_server.local_only && req.parsed_body.type==BODY_JSON &&
+       !hw_json_validate(req.body,(size_t)req.body_length)) {
+        ingress_error(client_fd,400,"Invalid JSON");
+        free(req.body);
+        goto ingress_close;
+    }
     parse_multipart_body(&req);
     __sync_fetch_and_add(&g_server.total_requests, 1);
 
@@ -2714,7 +2796,16 @@ ingress_close:
                 snprintf(sa->path, HW_MAX_PATH, "%s", req.path);
                 pthread_t tid;
                 /* v5.3: pthread_create 失敗時のリソースリーク防止 */
-                count_stream(1);
+                pthread_mutex_lock(&g_server.thread_mutex);
+                int allowed=g_server.active_streams<HW_MAX_SSE_CLIENTS;
+                if(allowed) g_server.active_streams++;
+                pthread_mutex_unlock(&g_server.thread_mutex);
+                if(!allowed) {
+                    free(sa);
+                    ingress_error(client_fd,503,"Too many event streams");
+                    if(req.body) free(req.body);
+                    free(raw);close_socket(client_fd);return;
+                }
                 if (pthread_create(&tid, NULL, sse_client_thread, sa) != 0) {
                     count_stream(-1);
                     free(sa);
@@ -3012,6 +3103,7 @@ static Value fn_server_create(int argc, Value *argv) {
     if (g_server.configured) clear_server_config();
     memset(&g_server, 0, sizeof(g_server));
     g_server.configured = 1;
+    g_server.body_limit = HW_MAX_BODY;
     g_server.listen_fd = INVALID_SOCK;
     g_server.port = (int)port_value;
     snprintf(g_server.bind_address,sizeof(g_server.bind_address),"%s",address);
@@ -3046,6 +3138,36 @@ static Value fn_local_server_create(int argc, Value *argv) {
     Value created = fn_server_create(1, &port);
     if (created.boolean) g_server.local_only = 1;
     return created;
+}
+
+static Value fn_body_limit(int argc, Value *argv) {
+    (void)argc;
+    if (!g_server.configured || g_server.running || argv[0].type != VALUE_NUMBER)
+        return hajimu_bool(false);
+    double n=argv[0].number;
+    if (!(n>=1 && n<=HW_MAX_CONFIGURED_BODY) || n!=(int)n) return hajimu_bool(false);
+    g_server.body_limit=(size_t)n;
+    return hajimu_bool(true);
+}
+
+/* リクエスト本文を UTF-8 文字列に変換せず、必要な区間だけバイト配列にする。 */
+static Value fn_body_bytes(int argc, Value *argv) {
+    (void)argc;
+    const HttpRequest *req=ctx_req();
+    if (!req || argv[0].type!=VALUE_NUMBER || argv[1].type!=VALUE_NUMBER) return hajimu_null();
+    double start=argv[0].number,count=argv[1].number;
+    if (!(start>=0 && start<=req->body_length && count>=0 && count<=65536) ||
+        start!=(int)start || count!=(int)count || count>req->body_length-start) return hajimu_null();
+    Value out=hajimu_array();
+    for(int i=0;i<(int)count;i++)
+        hajimu_array_push(&out,hajimu_number((unsigned char)req->body[(int)start+i]));
+    return out;
+}
+
+static Value fn_body_length(int argc, Value *argv) {
+    (void)argc; (void)argv;
+    const HttpRequest *req=ctx_req();
+    return req ? hajimu_number(req->body_length):hajimu_null();
 }
 
 /* --- ミドルウェア --- */
@@ -3475,8 +3597,10 @@ static Value fn_static_dir(int argc, Value *argv) {
 static Value fn_static_cache(int argc, Value *argv) {
     (void)argc;
     if (argv[0].type != VALUE_NUMBER) return hajimu_bool(false);
-    g_server.static_cache_seconds = (int)argv[0].number;
-    g_server.static_etag = 1;
+    double seconds=argv[0].number;
+    if(!(seconds>=0 && seconds<=31536000) || seconds!=(int)seconds) return hajimu_bool(false);
+    g_server.static_cache_seconds=(int)seconds;
+    g_server.static_etag=seconds>0;
     return hajimu_bool(true);
 }
 
@@ -3766,6 +3890,13 @@ static Value fn_json_parse(int argc, Value *argv) {
     return parse_json_inner(&p,0);
 }
 
+/* JSON の構文を検証する。便利パーサーの結果を成功判定として用いない。 */
+static Value fn_json_valid(int argc, Value *argv) {
+    (void)argc;
+    return hajimu_bool(argv[0].type==VALUE_STRING &&
+        argv[0].string.byte_length>=0 && hw_json_validate(argv[0].string.data,(size_t)argv[0].string.byte_length));
+}
+
 /* JSON生成 — はじむ値 → JSON 文字列 */
 static int json_inner(Value *val,char *buf,int buf_size,int depth);
 static int value_to_json(Value *val,char *buf,int size){return json_inner(val,buf,size,0);}
@@ -4016,7 +4147,15 @@ static Value fn_server_start(int argc, Value *argv) {
             ca->fd = client_fd;
             ca->addr = client_addr;
             pthread_t th;
-            if (pthread_create(&th, NULL, client_thread_func, ca) == 0) {
+            pthread_attr_t attributes;
+            int created=-1;
+            if(pthread_attr_init(&attributes)==0) {
+                /* リクエスト/レスポンス構造体とテンプレート処理に必要な余裕を取る。 */
+                if(pthread_attr_setstacksize(&attributes,8u*1024u*1024u)==0)
+                    created=pthread_create(&th,&attributes,client_thread_func,ca);
+                pthread_attr_destroy(&attributes);
+            }
+            if (created == 0) {
                 pthread_detach(th);
             } else {
                 handle_client(client_fd, &client_addr);
@@ -4025,8 +4164,13 @@ static Value fn_server_start(int argc, Value *argv) {
                 g_server.active_threads--;
                 pthread_mutex_unlock(&g_server.thread_mutex);
             }
+        } else if (g_server.max_threads > 0) {
+            /* 予算が尽きたら新たなアプリ処理を開始しない。 */
+            static const char busy[]="HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n"
+                "Cache-Control: no-store\r\nContent-Length: 0\r\n\r\n";
+            send_all(client_fd,busy,sizeof(busy)-1,0);
+            close_socket(client_fd);
         } else {
-            /* フォールバック: 同期処理 */
             handle_client(client_fd, &client_addr);
         }
     }
@@ -4256,15 +4400,14 @@ static Value fn_session_timeout(int argc, Value *argv) {
 static Value fn_keep_alive(int argc, Value *argv) {
     if (argc < 1 || argv[0].type != VALUE_BOOL)
         return hajimu_bool(false);
-    g_server.keep_alive_enabled = argv[0].boolean ? 1 : 0;
-    if (argc >= 2 && argv[1].type == VALUE_NUMBER)
-        g_server.keep_alive_timeout = (int)argv[1].number;
-    else
-        g_server.keep_alive_timeout = 15;
-    if (argc >= 3 && argv[2].type == VALUE_NUMBER)
-        g_server.keep_alive_max_requests = (int)argv[2].number;
-    else
-        g_server.keep_alive_max_requests = 100;
+    if(!g_server.configured || g_server.running) return hajimu_bool(false);
+    double timeout=argc>=2&&argv[1].type==VALUE_NUMBER?argv[1].number:argc>=2?-1:15;
+    double requests=argc>=3&&argv[2].type==VALUE_NUMBER?argv[2].number:argc>=3?-1:100;
+    if(!(timeout>=1&&timeout<=30) || timeout!=(int)timeout ||
+       !(requests>=1&&requests<=1000) || requests!=(int)requests) return hajimu_bool(false);
+    g_server.keep_alive_enabled=argv[0].boolean ? 1:0;
+    g_server.keep_alive_timeout=(int)timeout;
+    g_server.keep_alive_max_requests=(int)requests;
     return hajimu_bool(true);
 }
 
@@ -4552,6 +4695,9 @@ static Value fn_write_chunk(int argc, Value *argv) {
     HttpResponse *resp = ctx_resp();
     socket_t fd = ctx_fd();
     if (!resp || fd == INVALID_SOCK) return hajimu_bool(false);
+    const HttpRequest *request=ctx_req();
+    if (!request || request->method==METHOD_HEAD || strcmp(request->http_version,"HTTP/1.0")==0 ||
+        (resp->sent && !resp->chunked_started)) return hajimu_bool(false);
 
     if (!resp->sent) {
         /* 最初の書き込み: ヘッダーを送信 */
@@ -4572,6 +4718,8 @@ static Value fn_write_chunk(int argc, Value *argv) {
             __cver, resp->status_code, status_text(resp->status_code),
             resp->content_type, date,
             g_server.keep_alive_enabled ? "keep-alive" : "close");
+        if(g_server.local_only)
+            hlen += stored_printf(hdr+hlen,sizeof(hdr)-hlen,"Cache-Control: no-store\r\n");
         for (int i = 0; i < resp->header_count; i++)
             hlen += stored_printf(hdr + hlen, sizeof(hdr) - hlen,
                 "%s: %s\r\n", resp->headers[i].key, resp->headers[i].value);
@@ -4591,11 +4739,30 @@ static Value fn_write_chunk(int argc, Value *argv) {
     return hajimu_bool(true);
 }
 
+/* バイナリのチャンク送信（最大 65536 バイト/呼出）。 */
+static Value fn_write_binary(int argc, Value *argv) {
+    (void)argc;
+    if(argv[0].type!=VALUE_ARRAY || argv[0].array.length<0 ||
+       argv[0].array.length>65536) return hajimu_bool(false);
+    char bytes[65536];
+    for(int i=0;i<argv[0].array.length;i++){
+        const Value *n=&argv[0].array.elements[i];
+        if(n->type!=VALUE_NUMBER || !(n->number>=0 && n->number<=255) ||
+           n->number!=(int)n->number) return hajimu_bool(false);
+        bytes[i]=(char)(unsigned char)n->number;
+    }
+    Value input={0};
+    input.type=VALUE_STRING;
+    input.string.data=bytes;
+    input.string.byte_length=argv[0].array.length;
+    return fn_write_chunk(1,&input);
+}
+
 /* 終了(データ?) — チャンク転送を終了 */
 static Value fn_end_chunk(int argc, Value *argv) {
     HttpResponse *resp = ctx_resp();
     socket_t fd = ctx_fd();
-    if (!resp || fd == INVALID_SOCK) return hajimu_bool(false);
+    if (!resp || fd == INVALID_SOCK || (resp->sent&&!resp->chunked_started)) return hajimu_bool(false);
 
     if(argc>=1 && argv[0].type==VALUE_STRING){
         if(!fn_write_chunk(argc,argv).boolean) return hajimu_bool(false);
@@ -4860,6 +5027,7 @@ static Value fn_directory_listing(int argc, Value *argv) {
 /* 信頼プロキシ(有効) */
 static Value fn_trust_proxy(int argc, Value *argv) {
     if (argc < 1 || argv[0].type != VALUE_BOOL) return hajimu_bool(false);
+    if(g_server.local_only && argv[0].boolean) return hajimu_bool(false);
     g_server.trust_proxy = argv[0].boolean ? 1 : 0;
     return hajimu_bool(true);
 }
@@ -4867,9 +5035,10 @@ static Value fn_trust_proxy(int argc, Value *argv) {
 /* 最大スレッド数(数) */
 static Value fn_max_threads(int argc, Value *argv) {
     if (argc < 1 || argv[0].type != VALUE_NUMBER) return hajimu_bool(false);
-    int n = (int)argv[0].number;
-    if (n < 1) n = 1;
-    if (n > 256) n = 256;
+    double number=argv[0].number;
+    if (!g_server.configured || g_server.running || !(number>=1 && number<=HW_MAX_THREADS) ||
+        number!=(int)number) return hajimu_bool(false);
+    int n = (int)number;
     g_server.max_threads = n;
     return hajimu_bool(true);
 }
@@ -5406,6 +5575,10 @@ static HajimuPluginFunc functions[] = {
     {"ローカルサーバー作成", fn_local_server_create, 0, 1},
     {"起動",               fn_server_start,        0, 1},
     {"停止",               fn_server_stop,         0, 0},
+    {"本文上限",            fn_body_limit,         1, 1},
+    {"本文バイト数",        fn_body_length,        0, 0},
+    {"本文バイト列",        fn_body_bytes,         2, 2},
+    {"バイト列書き込み",    fn_write_binary,       1, 1},
     {"ポート取得",          fn_get_port,            0, 0},
     {"実行中",             fn_is_running,          0, 0},
     {"サーバー情報",        fn_server_info_v2,      0, 0},
@@ -5447,6 +5620,7 @@ static HajimuPluginFunc functions[] = {
     {"コンテンツタイプ設定", fn_set_content_type,     1, 1},
     /* JSON ユーティリティ (2) */
     {"JSON解析",           fn_json_parse,           1, 1},
+    {"JSON妥当性",         fn_json_valid,           1, 1},
     {"JSON生成",           fn_json_stringify,       1, 1},
     /* 設定 (5) */
     {"静的ファイル",        fn_static_dir,           1, 1},

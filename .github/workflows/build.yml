@@ -76,6 +76,7 @@ jobs:
         run: |
           make -B -j2 -C _hajimu
           python3 tests/local_app.py _hajimu/nihongo hajimu_web.hjp
+          python3 tests/local_bounds.py _hajimu/nihongo hajimu_web.hjp
           python3 tests/local_http.py _hajimu/nihongo hajimu_web.hjp
 
       # ── Windows (MSYS2 MINGW64) ───────────────────────
