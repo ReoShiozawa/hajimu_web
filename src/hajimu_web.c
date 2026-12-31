@@ -754,6 +754,7 @@ static void generate_etag(FILE *file, long file_size, char *etag, int etag_size)
 
 #include "http_framing.h"
 #include "json_validate.h"
+#include "json_to_value.h"
 
 static int parse_http_request(const char *raw, int raw_len, HttpRequest *req) {
     memset(req, 0, sizeof(*req));
@@ -2731,11 +2732,14 @@ ingress_close:
 
     /* ボディ自動解析 */
     auto_parse_body(&req);
-    if(g_server.local_only && req.parsed_body.type==BODY_JSON &&
-       !hw_json_validate(req.body,(size_t)req.body_length)) {
-        ingress_error(client_fd,400,"Invalid JSON");
-        free(req.body);
-        goto ingress_close;
+    if(g_server.local_only && req.parsed_body.type==BODY_JSON) {
+        Value parsed=hajimu_null();
+        if(!hw_json_as_value(req.body,(size_t)req.body_length,&parsed)) {
+            ingress_error(client_fd,400,"Invalid JSON");
+            free(req.body);
+            goto ingress_close;
+        }
+        free_request(parsed);
     }
     parse_multipart_body(&req);
     __sync_fetch_and_add(&g_server.total_requests, 1);
@@ -3769,125 +3773,29 @@ static Value fn_set_content_type(int argc, Value *argv) {
 
 /* --- #6 JSON ユーティリティ --- */
 
-/* JSON解析 — 簡易 JSON パーサー（文字列 → はじむ配列/文字列） */
-static Value parse_json_inner(const char **p,int depth);
-
-static void skip_ws(const char **p) {
-    while (**p == ' ' || **p == '\t' || **p == '\n' || **p == '\r') (*p)++;
+/* JSON解析(文字列) → はじむ値。構文・表現不能な入力はnull。 */
+static int parse_json_argument(const Value *value,Value *out) {
+    return value->type==VALUE_STRING && value->string.byte_length>=0 &&
+        hw_json_as_value(value->string.data,(size_t)value->string.byte_length,out);
 }
-
-static Value parse_json_string(const char **p) {
-    if (**p != '"') return hajimu_string("");
-    (*p)++; /* skip " */
-    char buf[HW_MAX_HEADER_VALUE];
-    int bi = 0;
-    while (**p && **p != '"' && bi < HW_MAX_HEADER_VALUE - 2) {
-        if (**p == '\\') {
-            (*p)++;
-            switch (**p) {
-                case '"':  buf[bi++] = '"'; break;
-                case '\\': buf[bi++] = '\\'; break;
-                case '/':  buf[bi++] = '/'; break;
-                case 'n':  buf[bi++] = '\n'; break;
-                case 't':  buf[bi++] = '\t'; break;
-                case 'r':  buf[bi++] = '\r'; break;
-                default:   buf[bi++] = **p; break;
-            }
-        } else {
-            buf[bi++] = **p;
-        }
-        (*p)++;
-    }
-    if (**p == '"') (*p)++; /* skip closing " */
-    buf[bi] = '\0';
-    return hajimu_string(buf);
-}
-
-static Value parse_json_inner(const char **p,int depth) {
-    if(depth>48) return hajimu_null();
-    skip_ws(p);
-    if (**p == '"') {
-        return parse_json_string(p);
-    } else if (**p == '{') {
-        /* オブジェクト → VALUE_DICT (v5.0) */
-        (*p)++;
-        skip_ws(p);
-        /* まずキー・値を一時配列に収集 */
-        char *tmp_keys[256];
-        Value tmp_vals[256];
-        int tmp_count = 0;
-        if (**p != '}') {
-            while (**p && tmp_count < 256) {
-                skip_ws(p);
-                Value key = parse_json_string(p);
-                skip_ws(p);
-                if (**p == ':') (*p)++;
-                Value val = parse_json_inner(p,depth+1);
-                tmp_keys[tmp_count] = key.string.data
-                    ? strdup(key.string.data) : strdup("");
-                tmp_vals[tmp_count] = val;
-                tmp_count++;
-                skip_ws(p);
-                if (**p == ',') (*p)++;
-                else break;
-            }
-        }
-        skip_ws(p);
-        if (**p == '}') (*p)++;
-        /* VALUE_DICT 構築 */
-        Value dict;
-        memset(&dict, 0, sizeof(dict));
-        dict.type = VALUE_DICT;
-        if (tmp_count > 0) {
-            dict.dict.keys = (char **)calloc(tmp_count, sizeof(char *));
-            dict.dict.values = (Value *)calloc(tmp_count, sizeof(Value));
-            dict.dict.length = tmp_count;
-            dict.dict.capacity = tmp_count;
-            for (int i = 0; i < tmp_count; i++) {
-                dict.dict.keys[i] = tmp_keys[i];
-                dict.dict.values[i] = tmp_vals[i];
-            }
-        }
-        return dict;
-    } else if (**p == '[') {
-        (*p)++;
-        Value arr = hajimu_array();
-        skip_ws(p);
-        if (**p == ']') { (*p)++; return arr; }
-        while (**p) {
-            Value val = parse_json_inner(p,depth+1);
-            hajimu_array_push(&arr, val);
-            skip_ws(p);
-            if (**p == ',') (*p)++;
-            else break;
-        }
-        skip_ws(p);
-        if (**p == ']') (*p)++;
-        return arr;
-    } else if (**p == 't') {
-        if (strncmp(*p, "true", 4) == 0) { *p += 4; return hajimu_bool(true); }
-        return hajimu_null();
-    } else if (**p == 'f') {
-        if (strncmp(*p, "false", 5) == 0) { *p += 5; return hajimu_bool(false); }
-        return hajimu_null();
-    } else if (**p == 'n') {
-        if (strncmp(*p, "null", 4) == 0) { *p += 4; return hajimu_null(); }
-        return hajimu_null();
-    } else if (**p == '-' || (**p >= '0' && **p <= '9')) {
-        char *end = NULL;
-        double num = strtod(*p, &end);
-        if (end != *p) { *p = end; return hajimu_number(num); }
-        return hajimu_null();
-    }
-    return hajimu_null();
-}
-
-/* JSON解析(文字列) → はじむ値 */
 static Value fn_json_parse(int argc, Value *argv) {
-    if (argc < 1 || argv[0].type != VALUE_STRING)
-        return hajimu_null();
-    const char *p = argv[0].string.data;
-    return parse_json_inner(&p,0);
+    (void)argc;
+    Value decoded=hajimu_null();
+    if(!parse_json_argument(&argv[0],&decoded)) return hajimu_null();
+    return decoded;
+}
+/* JSONのnullと解析失敗を明確に区別する。 */
+static Value fn_json_strict(int argc, Value *argv) {
+    (void)argc;
+    Value decoded=hajimu_null();
+    int success=parse_json_argument(&argv[0],&decoded);
+    Value result={0};result.type=VALUE_ARRAY;
+    result.array.elements=calloc(2,sizeof(Value));
+    if(!result.array.elements){if(success)free_request(decoded);return hajimu_null();}
+    result.array.length=result.array.capacity=2;
+    result.array.elements[0]=hajimu_bool(success);
+    result.array.elements[1]=success?decoded:hajimu_null();
+    return result;
 }
 
 /* JSON の構文を検証する。便利パーサーの結果を成功判定として用いない。 */
@@ -5620,6 +5528,7 @@ static HajimuPluginFunc functions[] = {
     {"コンテンツタイプ設定", fn_set_content_type,     1, 1},
     /* JSON ユーティリティ (2) */
     {"JSON解析",           fn_json_parse,           1, 1},
+    {"JSON厳密解析",       fn_json_strict,          1, 1},
     {"JSON妥当性",         fn_json_valid,           1, 1},
     {"JSON生成",           fn_json_stringify,       1, 1},
     /* 設定 (5) */

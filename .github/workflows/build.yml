@@ -70,6 +70,8 @@ jobs:
           make -B HAJIMU_INCLUDE=include
           gcc -std=gnu11 -Wall -Wextra -Werror tests/framing_test.c -o framing-test
           ./framing-test
+          gcc -std=gnu11 -Wall -Wextra -Iinclude tests/json_values_test.c -o json-values-test
+          ./json-values-test
 
       - name: 公開APIを実HTTPで検証 (macOS / Linux)
         if: runner.os != 'Windows'
@@ -77,6 +79,7 @@ jobs:
           make -B -j2 -C _hajimu
           python3 tests/local_app.py _hajimu/nihongo hajimu_web.hjp
           python3 tests/local_bounds.py _hajimu/nihongo hajimu_web.hjp
+          python3 tests/json_strict.py _hajimu/nihongo hajimu_web.hjp
           python3 tests/local_http.py _hajimu/nihongo hajimu_web.hjp
 
       # ── Windows (MSYS2 MINGW64) ───────────────────────
@@ -95,6 +98,8 @@ jobs:
           make -B HAJIMU_INCLUDE=include
           gcc -std=gnu11 -Wall -Wextra -Werror tests/framing_test.c -o framing-test
           ./framing-test
+          gcc -std=gnu11 -Wall -Wextra -Iinclude tests/json_values_test.c -o json-values-test
+          ./json-values-test
 
       # ── アーティファクト整理 ────────────────────────────
       - name: アーティファクトをリネーム
