@@ -84,6 +84,7 @@ W.起動(通知)
         assert request("POST","/json",b'{"x":[1,2]}',json)[0]==200
         assert request("POST","/json",b'{"x":[1,]}',json)[0]==400
         assert request("POST","/json",b'null extra',json)[0]==400
+        assert request("POST","/json",b'{"x":1,"\\u0078":2}',json)[0]==400
         status,_,_=request("POST","/bin",None,{**h,"Content-Length":"16777217"})
         assert status==413
     finally:
