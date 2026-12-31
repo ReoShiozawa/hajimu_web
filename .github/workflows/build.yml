@@ -42,13 +42,15 @@ jobs:
         run: |
           jq -e '.schema_version == 2 and (.name | type == "string") and (.version | type == "string") and (.entry | type == "string") and (.dependencies | type == "object")' hajimu.json >/dev/null
 
-      - name: はじむヘッダーを取得
+      - name: はじむ本体とヘッダーを取得
         uses: actions/checkout@v4
         with:
           repository: ReoShiozawa/hajimu
           ref: 1d04364cf314e8d88e856e25c92fe0a898b299d8 # v1.5.2
           path: _hajimu
-          sparse-checkout: include
+          sparse-checkout: |
+            include
+            src
 
       - name: ヘッダーをコピー
         shell: bash
@@ -59,7 +61,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y zlib1g-dev
+          sudo apt-get install -y zlib1g-dev libcurl4-openssl-dev
 
       # ── macOS / Linux ─────────────────────────────────
       - name: ビルド (macOS / Linux)
@@ -68,6 +70,13 @@ jobs:
           make -B HAJIMU_INCLUDE=include
           gcc -std=gnu11 -Wall -Wextra -Werror tests/framing_test.c -o framing-test
           ./framing-test
+
+      - name: 公開APIを実HTTPで検証 (macOS / Linux)
+        if: runner.os != 'Windows'
+        run: |
+          make -B -j2 -C _hajimu
+          python3 tests/local_app.py _hajimu/nihongo hajimu_web.hjp
+          python3 tests/local_http.py _hajimu/nihongo hajimu_web.hjp
 
       # ── Windows (MSYS2 MINGW64) ───────────────────────
       - name: MSYS2 セットアップ (Windows)
