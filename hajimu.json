@@ -1,7 +1,7 @@
 {
   "schema_version": 2,
   "name": "hajimu_web",
-  "version": "5.4.3",
+  "version": "5.5.0",
   "description": "はじむ用 HTTPウェブサーバープラグイン v5.4 — スレッドローカルコンテキスト・セッションTOCTOU防止・HTTP/1.0対応・Slowloris防御・レートLRU・テンプレート再帰制限・chunkedリクエスト対応",
   "author": "はじむ開発チーム",
   "license": "MIT",

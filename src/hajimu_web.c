@@ -5451,7 +5451,7 @@ static Value fn_server_info_v2(int argc, Value *argv) {
     info.dict.length = nkeys;
     info.dict.capacity = nkeys;
     info.dict.keys[0] = strdup("version");
-    info.dict.values[0] = hajimu_string("5.4.3");
+    info.dict.values[0] = hajimu_string("5.5.0");
     info.dict.keys[1] = strdup("port");
     info.dict.values[1] = hajimu_number(g_server.port);
     info.dict.keys[2] = strdup("routes");
@@ -5627,7 +5627,7 @@ HAJIMU_PLUGIN_ABI_EXPORT()
 HAJIMU_PLUGIN_EXPORT HajimuPluginInfo *hajimu_plugin_init(void) {
     static HajimuPluginInfo info = {
         .name           = "hajimu_web",
-        .version        = "5.4.3",
+        .version        = "5.5.0",
         .author         = "はじむ開発チーム",
         .description    = "HTTP ウェブサーバー v5.4 — スレッドローカルコンテキスト・TOCTOU防止・HTTP/1.0対応・Slowloris防御・レートLRU・テンプレート再帰制限・chunkedリクエスト対応",
         .functions      = functions,

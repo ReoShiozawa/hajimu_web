@@ -1,11 +1,13 @@
 <p align="center">
-  <img src="https://img.shields.io/badge/バージョン-5.4.3-blue" alt="version">
+  <img src="https://img.shields.io/badge/バージョン-5.5.0-blue" alt="version">
   <img src="https://img.shields.io/badge/言語-C11-orange" alt="lang">
   <img src="https://img.shields.io/badge/ライセンス-MIT-green" alt="license">
   <img src="https://img.shields.io/badge/対応-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey" alt="platform">
 </p>
 
 # hajimu_web
+
+v5.5.0 では、ローカル待受と実ポート通知、HTTP入出力制限、静的資産キャッシュ、厳密なJSON変換を追加しました。
 
 v5.4.3 では、リクエストごとの配列・辞書とコールバック戻り値の寿命を修正しました。
 戻り値の解放には本体の追加フックが必要です。旧本体でも起動できますが、長時間運用には同時更新を推奨します。
