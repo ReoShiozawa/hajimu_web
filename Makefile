@@ -5,7 +5,7 @@
 
 PLUGIN_NAME = hajimu_web
 SRC         = src/hajimu_web.c
-HEADERS     = src/http_framing.h src/static_open.h src/json_validate.h src/json_to_value.h
+HEADERS     = src/esm_manifest.h src/esm_mount.h src/http_framing.h src/static_open.h src/json_validate.h src/json_to_value.h
 OUT         = $(PLUGIN_NAME).hjp
 
 # vendored zlib (クロスコンパイル時に使用)
@@ -65,7 +65,7 @@ else ifeq ($(DETECTED_OS),Darwin)
 else
     CFLAGS  = -Wall -Wextra -O2 -std=gnu11 -fPIC -I$(HAJIMU_INCLUDE)
     CFLAGS += -shared
-    LDFLAGS = -lz -lpthread
+    LDFLAGS = -lz -lpthread -ldl
 endif
 
 .PHONY: all clean install uninstall help build-all build-linux build-windows
@@ -110,7 +110,7 @@ $(DIST)/$(PLUGIN_NAME)-linux-x64.hjp: $(SRC) $(HEADERS) $(ZLIB_SRC) | $(DIST)
 	  -D_GNU_SOURCE \
 	  -I$(HAJIMU_INCLUDE) -Ivendor/zlib \
 	  $< $(ZLIB_SRC) -o $@ \
-	  -lpthread -lm
+	  -lpthread -lm -ldl
 	@echo "  → $@"
 
 # Windows x86_64 (mingw-w64)
@@ -161,3 +161,8 @@ help:
 	@echo "  Windows: MSYS2 MinGW64 ターミナルで実行してください"
 	@echo "    pacman -S mingw-w64-x86_64-gcc"
 	@echo ""
+
+# Exercise this checkout, not the release binaries tracked in dist/.
+.PHONY: test-pinned-esm
+test-pinned-esm: $(OUT)
+	python3 tests/pinned_esm.py "$(HAJIMU)" "$(abspath $(OUT))"
