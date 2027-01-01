@@ -318,6 +318,8 @@ typedef struct {
     int        is_wildcard;
     int        has_callback;       /* はじむ関数コールバック */
     Value      callback_func;      /* VALUE_FUNCTION */
+    char       rpc_generation[65]; // fixed application-supplied release/document generation
+    int        rpc_limit;
     char       redirect_location[HW_MAX_PATH]; /* v5.1: 静的リダイレクトのLocation */
 } Route;
 
@@ -362,6 +364,7 @@ typedef struct {
     int           port;     /* 起動前: 指定値。listen 後: OS が割り当てた実ポート。 */
     int           configured;
     int           local_only;
+    int           rpc_enabled;
     size_t        body_limit;
     char          local_origin[48];
     char          bind_address[16];
@@ -2581,6 +2584,8 @@ static Value request_to_value(const HttpRequest *req) {
 /* リクエスト処理（メインハンドラ）                                     */
 /* ================================================================= */
 
+#include "local_rpc.h"
+
 /* 厳格モードでは受信処理が完了するまで、ユーザー定義エラーハンドラを実行しない。 */
 static void ingress_error(socket_t fd, int status, const char *message) {
     if (!g_server.local_only) {
@@ -2589,8 +2594,8 @@ static void ingress_error(socket_t fd, int status, const char *message) {
     }
     char header[192];
     int n = stored_printf(header,sizeof(header),
-        "HTTP/1.1 %d %s\r\nConnection: close\r\nCache-Control: no-store\r\nContent-Length: 0\r\n\r\n",
-        status, status_text(status));
+        "HTTP/1.1 %d %s\r\nConnection: close\r\nCache-Control: no-store\r\n%sContent-Length: 0\r\n\r\n",
+        status, status_text(status),status==405?"Allow: POST\r\n":"");
     send_all(fd, header, (size_t)n, 0);
 }
 
@@ -2605,7 +2610,7 @@ static void handle_client_request(socket_t client_fd, struct sockaddr_in *addr) 
     pthread_setspecific(g_ctx_key, &ctx);
 
   ka_loop: ;
-    ctx.req=NULL;ctx.resp=NULL;ctx.session_id[0]=0;
+    ctx.fd=client_fd;ctx.req=NULL;ctx.resp=NULL;ctx.session_id[0]=0;
     /* v5.4: リクエスト開始時刻を記録 (スレッドローカル) */
     clock_gettime(CLOCK_MONOTONIC, &ctx.request_start);
     char client_ip[64] = {0};
@@ -2711,6 +2716,16 @@ ingress_close:
         return;
     }
     size_t body_size=framed_chunked?chunks.decoded:declared;
+    Route *typed_rpc=NULL;
+    if(g_server.rpc_enabled && !strncmp(req.path,HW_RPC_PREFIX,HW_RPC_PREFIX_LEN)){
+        typed_rpc=hw_rpc_find(req.path);
+        req.body_length=(int)body_size;
+        int refused=hw_rpc_guard(typed_rpc,&req,raw,header_size);
+        if(refused){
+            ingress_error(client_fd,refused,"RPC request rejected");
+            goto ingress_close;
+        }
+    }
     if(body_size){
         req.body=(char *)malloc(body_size+1);
         if(!req.body) goto ingress_close;
@@ -2770,6 +2785,7 @@ ingress_close:
     /* v5.4: スレッドローカルコンテキストに req/resp を設定 */
     ctx.resp = &resp;
     ctx.req  = &req;
+    if(typed_rpc) ctx.fd=INVALID_SOCK;
 
     if (run_middlewares_before(&req, &resp) != 0) {
         if (!resp.sent) send_response_obj(client_fd, &resp);
@@ -2793,15 +2809,21 @@ ingress_close:
     }
 
     /* ルート検索 */
-    Route *route = find_route(req.method, req.path, &req);
+    Route *route = typed_rpc?typed_rpc:find_route(req.method, req.path, &req);
 
     if (g_server.esm_only && strncmp(req.path,HW_ESM_PREFIX,strlen(HW_ESM_PREFIX))==0) {
         hw_esm_response(&req,&resp);
         run_middlewares_after(&req,&resp);
         send_response_obj(client_fd,&resp);
     } else if (route) {
+        /* Typed responses have one validated fixed-length binary body. */
+        if(typed_rpc){
+            hw_rpc_call(typed_rpc,&req,&resp);
+            run_middlewares_after(&req,&resp);
+            send_response_obj(client_fd,&resp);
+        }
         /* SSE ルートチェック */
-        if (route->has_callback && route->is_wildcard == 2) {
+        else if (route->has_callback && route->is_wildcard == 2) {
             /* SSE 接続 — 別スレッドで処理 */
             SSEThreadArg *sa = (SSEThreadArg *)malloc(sizeof(SSEThreadArg));
             if (sa) {
@@ -5494,6 +5516,8 @@ static HajimuPluginFunc functions[] = {
     {"ローカルサーバー作成", fn_local_server_create, 0, 1},
     {"起動",               fn_server_start,        0, 1},
     {"停止",               fn_server_stop,         0, 0},
+    {"バイナリRPC",         fn_binary_rpc,         4, 4},
+    {"binary_rpc",          fn_binary_rpc,         4, 4},
     {"本文上限",            fn_body_limit,         1, 1},
     {"本文バイト数",        fn_body_length,        0, 0},
     {"本文バイト列",        fn_body_bytes,         2, 2},

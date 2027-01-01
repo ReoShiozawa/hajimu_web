@@ -5,7 +5,7 @@
 
 PLUGIN_NAME = hajimu_web
 SRC         = src/hajimu_web.c
-HEADERS     = src/esm_manifest.h src/esm_mount.h src/http_framing.h src/static_open.h src/json_validate.h src/json_to_value.h
+HEADERS     = src/local_rpc.h src/esm_manifest.h src/esm_mount.h src/http_framing.h src/static_open.h src/json_validate.h src/json_to_value.h
 OUT         = $(PLUGIN_NAME).hjp
 
 # vendored zlib (クロスコンパイル時に使用)
@@ -166,3 +166,7 @@ help:
 .PHONY: test-pinned-esm
 test-pinned-esm: $(OUT)
 	python3 tests/pinned_esm.py "$(HAJIMU)" "$(abspath $(OUT))"
+
+.PHONY: test-typed-rpc
+test-typed-rpc: $(OUT)
+	python3 tests/typed_rpc.py "$(HAJIMU)" "$(abspath $(OUT))"
