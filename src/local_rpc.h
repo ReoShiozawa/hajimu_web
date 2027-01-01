@@ -97,7 +97,19 @@ static Value hw_rpc_bytes(const HttpRequest *req){
     return bytes;
 }
 
+static void hw_rpc_clear_generation(HttpResponse *resp){
+    // ミドルウェアが同名ヘッダーを設定しても、RPC自身だけが世代を確定する。
+    int j=0;
+    for(int i=0;i<resp->header_count;i++){
+        if(!strcasecmp(resp->headers[i].key,"X-Hajimu-Generation")) continue;
+        if(i!=j) resp->headers[j]=resp->headers[i];
+        j++;
+    }
+    resp->header_count=j;
+}
+
 static void hw_rpc_call(Route *route,HttpRequest *req,HttpResponse *resp){
+    hw_rpc_clear_generation(resp);
     free(resp->body);
     resp->body=NULL;
     resp->body_length=0;
@@ -136,13 +148,16 @@ static void hw_rpc_call(Route *route,HttpRequest *req,HttpResponse *resp){
                         body[i]=(char)(unsigned char)values[i];
                     }
                     // 全要素が妥当と分かってから本文を設定する。
-                    if(valid){
+                    if(valid && resp->header_count<HW_MAX_RESP_HEADERS && !g_shutdown){
                         body[n]=0;
                         resp->body=body;
                         resp->body_length=n;
                         resp->status_code=200;
                         response_set_header(resp,"X-Hajimu-Generation",route->rpc_generation);
-                    }else free(body);
+                    }else{
+                        free(body);
+                        if(g_shutdown) resp->status_code=503;
+                    }
                 }
             }
             release_result(&result);
