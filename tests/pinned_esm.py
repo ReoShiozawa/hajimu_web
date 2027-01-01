@@ -103,6 +103,8 @@ with tempfile.TemporaryDirectory() as td:
                 assert hdr["Content-Type"].startswith("application/javascript")
             if method == "HEAD":
                 assert int(hdr["Content-Length"]) == len(V1)
+        status,body,hdr=request(port,"GET","/__esm/main.mjs",headers={"If-None-Match":"*"})
+        assert (status,body,hdr["Cache-Control"])==(200,V1,"no-store")
         assert request(port, "GET", "/not-selected.mjs")[0] == 404
         assert request(port, "GET", "/ordinary")[1] == b"ok"
         assert request(port, "POST", "/__esm/main.mjs", headers={"Origin":f"http://127.0.0.1:{port}"})[0] == 405

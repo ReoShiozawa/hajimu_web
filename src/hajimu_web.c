@@ -368,6 +368,8 @@ typedef struct {
     double        owner_next_tick;
     Value         owner_callback;
     int           rpc_enabled;
+    int           local_token_required;
+    char          local_write_token[65]; // 32-byte secret as lowercase hex
     size_t        body_limit;
     char          local_origin[48];
     char          bind_address[16];
@@ -763,6 +765,8 @@ static void generate_etag(FILE *file, long file_size, char *etag, int etag_size)
 /* ================================================================= */
 
 #include "http_framing.h"
+#include "local_token.h"
+#include "cache_conditional.h"
 #include "json_validate.h"
 #include "json_to_value.h"
 
@@ -831,6 +835,19 @@ static int parse_http_request(const char *raw, int raw_len, HttpRequest *req) {
             cookie_hdr, req->cookies, HW_MAX_QUERY_PARAMS);
     }
     return 0;
+}
+
+// Auth is the ingress boundary's decision. In opt-in mode do not pass its
+// secret header into the generic request dictionary or header lookup APIs.
+static void hw_hide_local_token(HttpRequest *req){
+    int next=0;
+    for(int i=0;i<req->header_count;i++){
+        if(!strcasecmp(req->headers[i].key,HW_LOCAL_TOKEN_HEADER))continue;
+        if(next!=i)req->headers[next]=req->headers[i];
+        ++next;
+    }
+    for(int i=next;i<req->header_count;i++)memset(&req->headers[i],0,sizeof(req->headers[i]));
+    req->header_count=next;
 }
 
 /* ================================================================= */
@@ -2073,10 +2090,10 @@ static int try_static_directory(socket_t fd, const HttpRequest *req,
 
     /* ETag / 304 判定 */
     char etag[128] = {0};
-    if (g_server.static_etag) {
+    if (g_server.static_etag && (!g_server.local_only || g_server.static_cache_seconds>0)) {
         generate_etag(f, file_size, etag, sizeof(etag));
         const char *if_none_match = get_header(req, "If-None-Match");
-        if (etag[0] && if_none_match && strcmp(if_none_match, etag) == 0) {
+        if (hw_etag_matches(if_none_match,etag)) {
             fclose(f);
             char response[512];
             int bytes=stored_printf(response,sizeof(response),
@@ -2623,7 +2640,9 @@ static void handle_client_request(socket_t client_fd, struct sockaddr_in *addr) 
     char buf[HW_READ_BUF];
     int total=0, incoming_complete=0, framed_chunked=0;
     size_t capacity=HW_READ_BUF, header_size=0, declared=0;
-    const size_t max_wire=g_server.body_limit+64u*1024u;
+    size_t request_limit=g_server.body_limit,max_wire=request_limit+64u*1024u;
+    HttpRequest req;
+    Route *typed_rpc=NULL;
     HWChunks chunks={0};
     char *raw=(char *)malloc(capacity+1);
     if(!raw){close_socket(client_fd);return;}
@@ -2696,6 +2715,26 @@ static void handle_client_request(socket_t client_fd, struct sockaddr_in *addr) 
                 ingress_error(client_fd, 403, "Forbidden");
                 goto ingress_close;
             }
+            if(g_server.local_only && g_server.local_token_required &&
+               !hw_local_write_authorized(raw,header_size,g_server.local_write_token)){
+                ingress_error(client_fd,403,"Forbidden");goto ingress_close;
+            }
+            // Parse the validated headers before reading the remaining body.
+            // A typed endpoint's generation/media/route/body limit therefore
+            // cannot trigger 100-continue or consume its full invalid body.
+            if(parse_http_request(raw,(int)header_size,&req)!=0){
+                ingress_error(client_fd,400,"Bad request");goto ingress_close;
+            }
+            if(g_server.local_only && g_server.local_token_required)hw_hide_local_token(&req);
+            if(g_server.rpc_enabled && !strncmp(req.path,HW_RPC_PREFIX,HW_RPC_PREFIX_LEN)){
+                typed_rpc=hw_rpc_find(req.path);
+                req.body_length=(int)declared;
+                int refused=hw_rpc_guard(typed_rpc,&req,raw,header_size);
+                if(refused){ingress_error(client_fd,refused,"RPC request rejected");goto ingress_close;}
+                if((size_t)typed_rpc->rpc_limit<request_limit)request_limit=(size_t)typed_rpc->rpc_limit;
+                max_wire=request_limit+64u*1024u;
+                if((size_t)total>max_wire){ingress_error(client_fd,413,"Request too large");goto ingress_close;}
+            }
             if(expect && (declared || framed_chunked) && (size_t)total==header_size){
                 static const char message[]="HTTP/1.1 100 Continue\r\n\r\n";
                 if(send_all(client_fd,message,sizeof(message)-1,0)<0) goto ingress_close;
@@ -2703,7 +2742,7 @@ static void handle_client_request(socket_t client_fd, struct sockaddr_in *addr) 
         }
         size_t avail=(size_t)total-header_size;
         if(framed_chunked){
-            int complete=hw_chunks(raw+header_size,avail,&chunks,NULL,g_server.body_limit);
+            int complete=hw_chunks(raw+header_size,avail,&chunks,NULL,request_limit);
             if(complete<0){ingress_error(client_fd,complete==-2?413:400,"Invalid request body");goto ingress_close;}
             if(!complete) continue;
             if(chunks.cursor<avail) ka_request_count=ka_max; /* no pipeline buffering */
@@ -2720,30 +2759,18 @@ ingress_close:
     }
 
     if(g_server.owner_interval&&g_shutdown)goto ingress_close;
-    HttpRequest req;
-    if (parse_http_request(raw, total, &req) != 0) {
-        ingress_error(client_fd, 400, "Bad request");
-        free(raw);
-        close_socket(client_fd);
-        return;
-    }
     size_t body_size=framed_chunked?chunks.decoded:declared;
-    Route *typed_rpc=NULL;
-    if(g_server.rpc_enabled && !strncmp(req.path,HW_RPC_PREFIX,HW_RPC_PREFIX_LEN)){
-        typed_rpc=hw_rpc_find(req.path);
-        req.body_length=(int)body_size;
+    req.body_length=(int)body_size;
+    if(typed_rpc){
         int refused=hw_rpc_guard(typed_rpc,&req,raw,header_size);
-        if(refused){
-            ingress_error(client_fd,refused,"RPC request rejected");
-            goto ingress_close;
-        }
+        if(refused){ingress_error(client_fd,refused,"RPC request rejected");goto ingress_close;}
     }
     if(body_size){
         req.body=(char *)malloc(body_size+1);
         if(!req.body) goto ingress_close;
         if(framed_chunked){
             HWChunks copy={0};
-            if(hw_chunks(raw+header_size,(size_t)total-header_size,&copy,req.body,g_server.body_limit)!=1){
+            if(hw_chunks(raw+header_size,(size_t)total-header_size,&copy,req.body,request_limit)!=1){
                 free(req.body);goto ingress_close;
             }
         }else memcpy(req.body,raw+header_size,body_size);
@@ -3102,6 +3129,8 @@ static void signal_handler(int sig) {
 /* 同じプロセスで設定し直すときも、登録した静的応答と mutex は一度だけ解放する。 */
 static void clear_server_config(void) {
     hw_esm_free(g_server.esm);g_server.esm=NULL;
+    memset(g_server.local_write_token,0,sizeof(g_server.local_write_token));
+    g_server.local_token_required=0;
     pthread_mutex_destroy(&g_server.sse_mutex);
     pthread_mutex_destroy(&g_server.thread_mutex);
     pthread_mutex_destroy(&g_server.callback_mutex);
@@ -3188,6 +3217,20 @@ static Value fn_local_server_create(int argc, Value *argv) {
     Value created = fn_server_create(1, &port);
     if (created.boolean) g_server.local_only = 1;
     return created;
+}
+
+static Value fn_local_write_token(int argc,Value *argv){
+    if(argc!=1||!g_server.configured||!g_server.local_only||g_server.running)
+        return hajimu_bool(false);
+    // Invalid first setup remains fail-closed for non-read requests. An
+    // invalid replacement cannot turn off or erase a previously valid token.
+    g_server.local_token_required=1;
+    if(argv[0].type!=VALUE_STRING || argv[0].string.byte_length!=HW_LOCAL_TOKEN_LENGTH ||
+       !hw_local_token_shape(argv[0].string.data,(size_t)argv[0].string.byte_length))
+        return hajimu_bool(false);
+    memcpy(g_server.local_write_token,argv[0].string.data,HW_LOCAL_TOKEN_LENGTH);
+    g_server.local_write_token[HW_LOCAL_TOKEN_LENGTH]=0;
+    return hajimu_bool(true);
 }
 
 static Value fn_body_limit(int argc, Value *argv) {
@@ -5171,8 +5214,9 @@ static Value fn_is_fresh(int argc, Value *argv) {
     if (inm) {
         for (int i = 0; i < resp->header_count; i++) {
             if (strcasecmp(resp->headers[i].key, "ETag") == 0)
-                return hajimu_bool(strcmp(inm, resp->headers[i].value) == 0);
+                return hajimu_bool(hw_etag_matches(inm,resp->headers[i].value));
         }
+        return hajimu_bool(false);
     }
     /* v5.2: If-Modified-Since — 日付比較 */
     const char *ims = get_header(req, "If-Modified-Since");
@@ -5548,6 +5592,8 @@ static HajimuPluginFunc functions[] = {
     /* サーバー管理 (7) */
     {"サーバー作成",         fn_server_create,      1, 2},
     {"ローカルサーバー作成", fn_local_server_create, 0, 1},
+    {"ローカル書込トークン", fn_local_write_token,   1, 1},
+    {"local_write_token",     fn_local_write_token,   1, 1},
     {"起動",               fn_server_start,        0, 1},
     {"停止",               fn_server_stop,         0, 0},
     {"バイナリRPC",         fn_binary_rpc,         4, 4},
