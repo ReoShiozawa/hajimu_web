@@ -353,7 +353,11 @@ typedef struct {
     char     path[HW_MAX_PATH];
 } SSEClient;
 
+#include "esm_manifest.h"
+
 typedef struct {
+    HwEsmSet     *esm;
+    int           esm_only;
     socket_t      listen_fd;
     int           port;     /* 起動前: 指定値。listen 後: OS が割り当てた実ポート。 */
     int           configured;
@@ -1981,6 +1985,7 @@ static char *render_template_file(const char *filename,
 /* ================================================================= */
 
 #include "static_open.h"
+#include "esm_mount.h"
 
 static int try_static_directory(socket_t fd, const HttpRequest *req,
                                 const char *static_dir) {
@@ -2217,6 +2222,7 @@ static int try_static_directory(socket_t fd, const HttpRequest *req,
 }
 
 static int serve_static_file(socket_t fd, const HttpRequest *req) {
+    if (g_server.esm_only) return 0; /* no directory fallback in manifest mode */
     if (g_server.static_dir[0] == '\0' &&
         g_server.static_dir_extra_count == 0) return 0;
     /* ディレクトリトラバーサル防止 */
@@ -2789,7 +2795,11 @@ ingress_close:
     /* ルート検索 */
     Route *route = find_route(req.method, req.path, &req);
 
-    if (route) {
+    if (g_server.esm_only && strncmp(req.path,HW_ESM_PREFIX,strlen(HW_ESM_PREFIX))==0) {
+        hw_esm_response(&req,&resp);
+        run_middlewares_after(&req,&resp);
+        send_response_obj(client_fd,&resp);
+    } else if (route) {
         /* SSE ルートチェック */
         if (route->has_callback && route->is_wildcard == 2) {
             /* SSE 接続 — 別スレッドで処理 */
@@ -3056,6 +3066,7 @@ static void signal_handler(int sig) {
 
 /* 同じプロセスで設定し直すときも、登録した静的応答と mutex は一度だけ解放する。 */
 static void clear_server_config(void) {
+    hw_esm_free(g_server.esm);g_server.esm=NULL;
     pthread_mutex_destroy(&g_server.sse_mutex);
     pthread_mutex_destroy(&g_server.thread_mutex);
     pthread_mutex_destroy(&g_server.callback_mutex);
@@ -5533,6 +5544,8 @@ static HajimuPluginFunc functions[] = {
     {"JSON生成",           fn_json_stringify,       1, 1},
     /* 設定 (5) */
     {"静的ファイル",        fn_static_dir,           1, 1},
+    {"固定ESM登録",         fn_pinned_esm,           2, 2},
+    {"pinned_esm",          fn_pinned_esm,           2, 2},
     {"静的キャッシュ",      fn_static_cache,         1, 1},
     {"CORS有効",           fn_cors_enable,          0, 0},
     {"CORS設定",           fn_cors_config,          1, 3},
