@@ -5,7 +5,7 @@
 
 PLUGIN_NAME = hajimu_web
 SRC         = src/hajimu_web.c
-HEADERS     = src/local_lifecycle.h src/local_rpc.h src/esm_manifest.h src/esm_mount.h src/http_framing.h src/static_open.h src/json_validate.h src/json_to_value.h
+HEADERS     = src/local_lifecycle.h src/local_rpc.h src/esm_manifest.h src/esm_mount.h src/http_framing.h src/local_token.h src/cache_conditional.h src/static_open.h src/json_validate.h src/json_to_value.h
 OUT         = $(PLUGIN_NAME).hjp
 
 # vendored zlib (クロスコンパイル時に使用)
