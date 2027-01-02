@@ -364,6 +364,9 @@ typedef struct {
     int           port;     /* 起動前: 指定値。listen 後: OS が割り当てた実ポート。 */
     int           configured;
     int           local_only;
+    int           owner_interval,owner_drain,owner_failed;
+    double        owner_next_tick;
+    Value         owner_callback;
     int           rpc_enabled;
     size_t        body_limit;
     char          local_origin[48];
@@ -2585,6 +2588,7 @@ static Value request_to_value(const HttpRequest *req) {
 /* ================================================================= */
 
 #include "local_rpc.h"
+#include "local_lifecycle.h"
 
 /* 厳格モードでは受信処理が完了するまで、ユーザー定義エラーハンドラを実行しない。 */
 static void ingress_error(socket_t fd, int status, const char *message) {
@@ -2656,6 +2660,13 @@ static void handle_client_request(socket_t client_fd, struct sockaddr_in *addr) 
             return;
         }
 
+        if(g_server.owner_interval){
+            double deadline=recv_deadline.tv_sec*1000.0+recv_deadline.tv_nsec/1000000.0;
+            double idle=hw_owner_clock_ms()+tv.tv_sec*1000.0;
+            int ready=hw_owner_wait_readable(client_fd,idle<deadline?idle:deadline);
+            if(ready<0||g_shutdown)goto ingress_close;
+            if(!ready){ingress_error(client_fd,408,"Request Timeout");goto ingress_close;}
+        }
         int n = (int)recv(client_fd, buf, sizeof(buf), 0);
         if (n <= 0) break;
 
@@ -2708,6 +2719,7 @@ ingress_close:
         free(raw);close_socket(client_fd);return;
     }
 
+    if(g_server.owner_interval&&g_shutdown)goto ingress_close;
     HttpRequest req;
     if (parse_http_request(raw, total, &req) != 0) {
         ingress_error(client_fd, 400, "Bad request");
@@ -2762,6 +2774,7 @@ ingress_close:
         }
         free_request(parsed);
     }
+    if(g_server.owner_interval&&g_shutdown){free(req.body);goto ingress_close;}
     parse_multipart_body(&req);
     __sync_fetch_and_add(&g_server.total_requests, 1);
 
@@ -3971,6 +3984,11 @@ static Value fn_route_list(int argc, Value *argv) {
 
 static Value fn_server_start(int argc, Value *argv) {
     if (g_server.tls_requested || !g_server.configured || g_server.running) return hajimu_bool(false);
+    if(g_server.owner_interval){
+        if(!g_server.local_only||g_server.max_threads)return hajimu_bool(false);
+        for(int i=0;i<g_server.route_count;i++)
+            if(g_server.routes[i].is_wildcard==2)return hajimu_bool(false);
+    }
     if (argc && ((argv[0].type != VALUE_FUNCTION && argv[0].type != VALUE_BUILTIN) ||
                  !hajimu_runtime_available())) return hajimu_bool(false);
 #ifdef _WIN32
@@ -4009,6 +4027,7 @@ static Value fn_server_start(int argc, Value *argv) {
         goto start_failed;
     }
     if (listen(g_server.listen_fd, 128) < 0) goto start_failed;
+    if(g_server.owner_interval&&!hw_owner_socket_mode(g_server.listen_fd,1))goto start_failed;
 
     /* 空きポートを探して閉じ直さず、実際に listen したソケットから番号を得る。 */
     socklen_t addr_len = sizeof(addr);
@@ -4057,6 +4076,14 @@ static Value fn_server_start(int argc, Value *argv) {
     fflush(stdout);
     /* メインイベントループ (v5.0: スレッドプール) */
     while (!g_shutdown) {
+        if(g_server.owner_interval){
+            int ready=hw_owner_wait_readable(g_server.listen_fd,hw_owner_clock_ms()+1000.0);
+            if(ready<0){
+                if(!g_shutdown)g_server.owner_failed=1;
+                break;
+            }
+            if(!ready)continue;
+        }
         struct sockaddr_in client_addr;
         socklen_t client_len = sizeof(client_addr);
         socket_t client_fd = accept(g_server.listen_fd,
@@ -4064,6 +4091,9 @@ static Value fn_server_start(int argc, Value *argv) {
         if (client_fd == INVALID_SOCK) {
             if (g_shutdown) break;
             continue;
+        }
+        if(g_server.owner_interval&&!hw_owner_socket_mode(client_fd,0)){
+            close_socket(client_fd);continue;
         }
         /* v5.2: TCP_NODELAY — 小レスポンスの遅延を解消 */
         {
@@ -4139,6 +4169,9 @@ static Value fn_server_start(int argc, Value *argv) {
         if(done) break;
         hjp_sleep_us(10000);
     }
+    // 接続を閉じた後も所有者の終了処理を協調実行し、結果が確定するまで待つ。
+    int owner_ok=!g_server.owner_interval||hw_owner_drain();
+    owner_ok=owner_ok&&!g_server.owner_failed;
     clear_server_config();
     g_server.running = 0;
 #ifdef _WIN32
@@ -4148,7 +4181,7 @@ static Value fn_server_start(int argc, Value *argv) {
     printf("\n[hajimu_web] サーバー停止 "
            "(リクエスト数: %lld, エラー数: %lld)\n",
            g_server.total_requests, g_server.error_count);
-    return hajimu_bool(true);
+    return hajimu_bool(owner_ok);
 
 start_failed:
     if (g_server.listen_fd != INVALID_SOCK) {
@@ -4356,6 +4389,7 @@ static Value fn_keep_alive(int argc, Value *argv) {
 
 /* SSE(パス, コールバック?) */
 static Value fn_sse_route(int argc, Value *argv) {
+    if(g_server.owner_interval)return hajimu_bool(false);
     if (argc < 1 || argv[0].type != VALUE_STRING) return hajimu_bool(false);
     if (g_server.route_count >= HW_MAX_ROUTES) return hajimu_bool(false);
     Route *r = &g_server.routes[g_server.route_count++];
@@ -4977,7 +5011,7 @@ static Value fn_trust_proxy(int argc, Value *argv) {
 static Value fn_max_threads(int argc, Value *argv) {
     if (argc < 1 || argv[0].type != VALUE_NUMBER) return hajimu_bool(false);
     double number=argv[0].number;
-    if (!g_server.configured || g_server.running || !(number>=1 && number<=HW_MAX_THREADS) ||
+    if (!g_server.configured || g_server.running || g_server.owner_interval || !(number>=1 && number<=HW_MAX_THREADS) ||
         number!=(int)number) return hajimu_bool(false);
     int n = (int)number;
     g_server.max_threads = n;
@@ -5518,6 +5552,8 @@ static HajimuPluginFunc functions[] = {
     {"停止",               fn_server_stop,         0, 0},
     {"バイナリRPC",         fn_binary_rpc,         4, 4},
     {"binary_rpc",          fn_binary_rpc,         4, 4},
+    {"ローカルライフサイクル",fn_owner_lifecycle, 3, 3},
+    {"local_owner_lifecycle",fn_owner_lifecycle, 3, 3},
     {"本文上限",            fn_body_limit,         1, 1},
     {"本文バイト数",        fn_body_length,        0, 0},
     {"本文バイト列",        fn_body_bytes,         2, 2},
